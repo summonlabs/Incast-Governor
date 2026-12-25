@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdio>
-#include <cstring>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "command_line.hpp"
@@ -37,8 +38,54 @@ void print_usage() {
     std::puts("  --duplicate-senders N   colliding duplicate sender rows (default 0)");
     std::puts("  --omit-senders N        rows removed from a saturated population (default 0)");
     std::puts("  --fan-in-state STATE    Present|Unknown|Stale|Contradictory|Reordered|OutOfWindow");
+    std::puts("  --seed N                seed of the fabricated evidence");
     std::puts("  --recovery              enable the explicit recovery policy");
     std::puts("  --json                  render the explanation as JSON");
+}
+
+const std::vector<tools::Option>& known_options() {
+    // A window holds kMaxSendersPerWindow rows, a queue at most its capacity.
+    static const std::vector<tools::Option> options{
+        tools::number("--senders", 0, kMaxSendersPerWindow),
+        tools::number("--spread-ns", 0, tools::kMaxSigned),
+        tools::number("--window-ns", 0, tools::kMaxSigned),
+        tools::number("--per-sender-bps", 0, UINT64_MAX),
+        tools::number("--service-bps", 0, UINT64_MAX),
+        tools::number("--queue-pressure-bp", 0, 10'000),
+        tools::number("--drops", 0, UINT64_MAX),
+        tools::number("--protected-senders", 0, kMaxSendersPerWindow),
+        tools::text("--protected-class"),
+        tools::number("--duplicate-senders", 0, kMaxSendersPerWindow),
+        tools::number("--omit-senders", 0, kMaxSendersPerWindow),
+        tools::text("--fan-in-state"),
+        tools::number("--seed", 0, UINT64_MAX),
+        tools::flag("--recovery"),
+        tools::flag("--json"),
+        tools::flag("--help")};
+    return options;
+}
+
+// The evidence states --fan-in-state accepts.
+std::optional<EvidenceState> parse_fan_in_state(std::string_view text) {
+    if (text == "Present") return EvidenceState::Present;
+    if (text == "Unknown") return EvidenceState::Unknown;
+    if (text == "Stale") return EvidenceState::Stale;
+    if (text == "Contradictory") return EvidenceState::Contradictory;
+    if (text == "Reordered") return EvidenceState::Reordered;
+    if (text == "OutOfWindow") return EvidenceState::OutOfWindow;
+    return std::nullopt;
+}
+
+int usage_error(const std::string& problem) {
+    std::fprintf(stderr, "incast-governor: %s\n", problem.c_str());
+    return 1;
+}
+
+// A result nobody could receive is not a success.
+int finish(int code) {
+    if (tools::output_written()) return code;
+    std::fprintf(stderr, "incast-governor: the output could not be written\n");
+    return 1;
 }
 
 synthetic::FanInSpec build_spec(const tools::Arguments& arguments) {
@@ -60,12 +107,8 @@ synthetic::FanInSpec build_spec(const tools::Arguments& arguments) {
         if (parsed) spec.protected_class = *parsed;
     }
     if (const auto state = arguments.value("--fan-in-state")) {
-        if (*state == "Unknown") spec.fan_in_state = EvidenceState::Unknown;
-        else if (*state == "Stale") spec.fan_in_state = EvidenceState::Stale;
-        else if (*state == "Contradictory") spec.fan_in_state = EvidenceState::Contradictory;
-        else if (*state == "Reordered") spec.fan_in_state = EvidenceState::Reordered;
-        else if (*state == "OutOfWindow") spec.fan_in_state = EvidenceState::OutOfWindow;
-        else spec.fan_in_state = EvidenceState::Present;
+        const auto parsed = parse_fan_in_state(*state);
+        if (parsed) spec.fan_in_state = *parsed;
     }
     return spec;
 }
@@ -89,6 +132,12 @@ Governor make_governor(const synthetic::FanInSpec& spec, bool recovery_enabled) 
 }
 
 int command_evaluate(const tools::Arguments& arguments) {
+    if (const auto klass = arguments.value("--protected-class"); klass && !parse_service_class(*klass)) {
+        return usage_error("unknown service class " + *klass);
+    }
+    if (const auto state = arguments.value("--fan-in-state"); state && !parse_fan_in_state(*state)) {
+        return usage_error("unknown evidence state " + *state);
+    }
     const synthetic::FanInSpec spec = build_spec(arguments);
     Governor governor = make_governor(spec, arguments.has("--recovery"));
     const Decision decision = governor.evaluate(synthetic::build(spec));
@@ -164,25 +213,32 @@ int main(int argc, char** argv) {
         print_usage();
         return 1;
     }
-    const std::string command = tools::find_command(
-        arguments, {"--senders", "--spread-ns", "--window-ns", "--per-sender-bps", "--service-bps",
-                    "--queue-pressure-bp", "--drops", "--protected-senders", "--protected-class",
-                    "--duplicate-senders", "--omit-senders", "--fan-in-state", "--seed"});
-    if (command.empty()) {
+    std::vector<std::string> words;
+    const std::string problem = tools::check_arguments(arguments, known_options(), 1, words);
+    if (!problem.empty()) return usage_error(problem);
+    if (arguments.has("--help")) {
+        print_usage();
+        return finish(0);
+    }
+    if (words.empty()) {
         print_usage();
         return 1;
+    }
+    const std::string& command = words.front();
+    if (command != "evaluate" && arguments.tokens.size() > 1) {
+        return usage_error("only evaluate takes options");
     }
     if (command == "version") {
         std::printf("%s %s (ABI %u, wire %u)\n", std::string(kProductName).c_str(),
                     std::string(kProductVersion).c_str(), kAbiVersion,
                     static_cast<unsigned>(kWireProtocolVersion));
-        return 0;
+        return finish(0);
     }
-    if (command == "evaluate") return command_evaluate(arguments);
-    if (command == "selftest") return command_selftest();
-    if (command == "help" || command == "--help" || command == "-h") {
+    if (command == "evaluate") return finish(command_evaluate(arguments));
+    if (command == "selftest") return finish(command_selftest());
+    if (command == "help" || command == "-h") {
         print_usage();
-        return 0;
+        return finish(0);
     }
     std::fprintf(stderr, "unknown command: %s\n", command.c_str());
     print_usage();

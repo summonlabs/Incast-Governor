@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -63,6 +64,9 @@ struct GovernorState {
 
     std::uint32_t incident_streak = 0;
     std::uint32_t clean_streak = 0;
+    // Windows below the standing classification. Not encoded: like the other
+    // streaks it starts again after a restore.
+    std::uint32_t lower_streak = 0;
 
     RecoveryTracker recovery{};
     std::vector<WindowRecord> history{};
@@ -207,8 +211,13 @@ public:
     [[nodiscard]] Decision evaluate(const EvidenceBundle& bundle);
 
     [[nodiscard]] GovernorState snapshot_state() const;
+    // Restores durable state as data and clears the live binding. The state of
+    // another destination is refused; generations, identities and accepted
+    // sequences this governor already reached are never lowered.
     [[nodiscard]] Status restore_state(const GovernorState& state);
 
+    // Clears the retained state and accepts work again. The state generation
+    // advances, and intervention identities already issued are not used again.
     void reset();
 
     [[nodiscard]] std::vector<Intervention> interventions() const;
@@ -232,7 +241,8 @@ private:
     GovernorConfig config_{};
     GovernorState state_{};
     bool accepting_ = true;
-    std::function<void(const Decision&)> observer_{};
+    // Shared, so that taking it under the lock runs no user copy constructor.
+    std::shared_ptr<const std::function<void(const Decision&)>> observer_{};
 };
 
 // Builds the explanation structure for a decision. Pure function.

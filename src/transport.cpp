@@ -4,6 +4,8 @@
 
 #include "incast/transport.hpp"
 
+#include <array>
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 
@@ -15,8 +17,10 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -45,6 +49,43 @@ void close_handle(std::uintptr_t handle) noexcept {
     ::closesocket(static_cast<SOCKET>(handle));
 #else
     ::close(static_cast<int>(handle));
+#endif
+}
+
+// Keeps a socket out of the child processes of this program. A child that inherits one holds the
+// port or the connection open after it has been closed here.
+void keep_private(std::uintptr_t handle) noexcept {
+#if defined(_WIN32)
+    ::SetHandleInformation(reinterpret_cast<HANDLE>(handle), HANDLE_FLAG_INHERIT, 0);
+#else
+    ::fcntl(static_cast<int>(handle), F_SETFD, FD_CLOEXEC);
+#endif
+}
+
+// A call that a signal interrupted has done nothing yet and is repeated.
+[[nodiscard]] bool interrupted() noexcept {
+#if defined(_WIN32)
+    return false;
+#else
+    return errno == EINTR;
+#endif
+}
+
+// The peer gave up before its connection was accepted: that connection is lost, not the listener.
+[[nodiscard]] bool peer_gave_up(int code) noexcept {
+#if defined(_WIN32)
+    return code == WSAECONNRESET;
+#else
+    return code == EINTR || code == ECONNABORTED || code == EPROTO;
+#endif
+}
+
+// The system has no handle or buffer left for one more connection at the moment.
+[[nodiscard]] bool out_of_resources(int code) noexcept {
+#if defined(_WIN32)
+    return code == WSAEMFILE || code == WSAENOBUFS;
+#else
+    return code == EMFILE || code == ENFILE || code == ENOBUFS || code == ENOMEM;
 #endif
 }
 
@@ -105,8 +146,19 @@ Status Listener::bind_loopback(std::uint16_t port) {
     const int handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (handle < 0) return fail(ErrorCode::IoFailure, "unable to create a listening socket");
 #endif
-    int reuse = 1;
-    ::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    keep_private(static_cast<std::uintptr_t>(handle));
+    int option = 1;
+#if defined(_WIN32)
+    // SO_REUSEADDR lets a second process bind a port that is being served on Windows. The port has
+    // to belong to one listener.
+    if (::setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&option),
+                     sizeof(option)) != 0) {
+        close_handle(static_cast<std::uintptr_t>(handle));
+        return fail(ErrorCode::IoFailure, "unable to claim the listening port exclusively");
+    }
+#else
+    ::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&option), sizeof(option));
+#endif
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -137,16 +189,26 @@ Status Listener::bind_loopback(std::uint16_t port) {
 
 Outcome<Connection> Listener::accept() {
     if (!valid()) return Error{ErrorCode::Closed, "listener is not bound"};
+    for (;;) {
 #if defined(_WIN32)
-    const SOCKET handle = ::accept(static_cast<SOCKET>(handle_), nullptr, nullptr);
-    if (handle == INVALID_SOCKET) return Error{ErrorCode::IoFailure, "accept failed"};
+        const SOCKET handle = ::accept(static_cast<SOCKET>(handle_), nullptr, nullptr);
+        const bool accepted = handle != INVALID_SOCKET;
 #else
-    const int handle = ::accept(static_cast<int>(handle_), nullptr, nullptr);
-    if (handle < 0) return Error{ErrorCode::IoFailure, "accept failed"};
+        const int handle = ::accept(static_cast<int>(handle_), nullptr, nullptr);
+        const bool accepted = handle >= 0;
 #endif
-    int nodelay = 1;
-    ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-    return Connection(static_cast<std::uintptr_t>(handle));
+        if (!accepted) {
+            const int code = last_error_code();
+            if (peer_gave_up(code)) continue;
+            return Error{out_of_resources(code) ? ErrorCode::CapacityExceeded : ErrorCode::IoFailure,
+                         "accept failed: socket error " + std::to_string(code)};
+        }
+        keep_private(static_cast<std::uintptr_t>(handle));
+        int nodelay = 1;
+        ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+                     sizeof(nodelay));
+        return Connection(static_cast<std::uintptr_t>(handle));
+    }
 }
 
 void Listener::close() {
@@ -186,9 +248,28 @@ Status Connection::connect_loopback(std::uint16_t port) {
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(port);
-    if (::connect(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    keep_private(static_cast<std::uintptr_t>(handle));
+    bool connected = ::connect(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+#if !defined(_WIN32)
+    if (!connected && interrupted()) {
+        // The attempt goes on after the signal; its result is read once the socket is writable.
+        pollfd pending{};
+        pending.fd = handle;
+        pending.events = POLLOUT;
+        while (::poll(&pending, 1, -1) < 0 && interrupted()) {
+        }
+        int code = 0;
+        socklen_t size = sizeof(code);
+        if (::getsockopt(handle, SOL_SOCKET, SO_ERROR, &code, &size) != 0) code = errno;
+        connected = code == 0;
+        errno = code;
+    }
+#endif
+    if (!connected) {
+        // Closing the socket may replace the error, so the text is made first.
+        const std::string reason = last_socket_error();
         close_handle(static_cast<std::uintptr_t>(handle));
-        return fail(ErrorCode::IoFailure, std::string("unable to connect to the coordinator: ") + last_socket_error());
+        return fail(ErrorCode::IoFailure, "unable to connect to the coordinator: " + reason);
     }
     int nodelay = 1;
     ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
@@ -207,9 +288,10 @@ Status Connection::send_all(std::span<const std::byte> data) {
                                 reinterpret_cast<const char*>(data.data() + offset), chunk, 0);
 #else
         const int sent = static_cast<int>(::send(static_cast<int>(handle_),
-                                                 reinterpret_cast<const char*>(data.data() + offset), chunk,
-                                                 MSG_NOSIGNAL));
+                                                 reinterpret_cast<const char*>(data.data() + offset),
+                                                 static_cast<std::size_t>(chunk), MSG_NOSIGNAL));
 #endif
+        if (sent < 0 && interrupted()) continue;
         if (sent <= 0) return fail(ErrorCode::IoFailure, "send failed");
         offset += static_cast<std::size_t>(sent);
     }
@@ -220,14 +302,19 @@ Outcome<std::size_t> Connection::recv_some(std::span<std::byte> buffer) {
     if (!valid()) return Error{ErrorCode::Closed, "connection is closed"};
     if (buffer.empty()) return std::size_t{0};
     const int chunk = static_cast<int>(buffer.size() > 1u << 20 ? 1u << 20 : buffer.size());
+    for (;;) {
 #if defined(_WIN32)
-    const int received = ::recv(static_cast<SOCKET>(handle_), reinterpret_cast<char*>(buffer.data()), chunk, 0);
+        const int received =
+            ::recv(static_cast<SOCKET>(handle_), reinterpret_cast<char*>(buffer.data()), chunk, 0);
 #else
-    const int received = static_cast<int>(::recv(static_cast<int>(handle_), reinterpret_cast<char*>(buffer.data()),
-                                                 chunk, 0));
+        const int received =
+            static_cast<int>(::recv(static_cast<int>(handle_), reinterpret_cast<char*>(buffer.data()),
+                                    static_cast<std::size_t>(chunk), 0));
 #endif
-    if (received < 0) return Error{ErrorCode::IoFailure, "receive failed"};
-    return static_cast<std::size_t>(received);
+        if (received < 0 && interrupted()) continue;
+        if (received < 0) return Error{ErrorCode::IoFailure, "receive failed"};
+        return static_cast<std::size_t>(received);
+    }
 }
 
 void Connection::shutdown_send() {
@@ -306,8 +393,9 @@ std::uint32_t load_u32(std::span<const std::byte> bytes, std::size_t offset) {
 std::uint16_t load_u16(std::span<const std::byte> bytes, std::size_t offset) {
     std::uint16_t value = 0;
     for (int index = 0; index < 2; ++index) {
-        value |= static_cast<std::uint16_t>(static_cast<std::uint8_t>(bytes[offset + static_cast<std::size_t>(index)]))
-                 << (index * 8);
+        value = static_cast<std::uint16_t>(
+            value | (static_cast<std::uint8_t>(bytes[offset + static_cast<std::size_t>(index)])
+                     << (index * 8)));
     }
     return value;
 }
@@ -384,7 +472,9 @@ Outcome<Frame> FramedChannel::receive() {
             return chunk.error();
         }
         if (chunk.value() == 0) {
-            return Error{ErrorCode::Closed, "peer closed the connection"};
+            if (filled == 0) return Error{ErrorCode::Closed, "peer closed the connection"};
+            protocol_errors_ += 1;
+            return Error{ErrorCode::TruncatedInput, "peer closed inside a frame header"};
         }
         filled += chunk.value();
     }
@@ -423,5 +513,16 @@ Outcome<Frame> FramedChannel::receive() {
 void FramedChannel::close() { connection_.close(); }
 
 void FramedChannel::shutdown() { connection_.shutdown_both(); }
+
+void FramedChannel::finish() {
+    connection_.shutdown_send();
+    std::array<std::byte, 512> discarded{};
+    for (;;) {
+        auto chunk = connection_.recv_some(discarded);
+        if (!chunk || chunk.value() == 0) return;
+    }
+}
+
+void FramedChannel::finish_sending() { connection_.shutdown_send(); }
 
 }  // namespace incast

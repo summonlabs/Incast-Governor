@@ -144,12 +144,18 @@ struct MessageError {
 // Coordinator control plane (out-of-band, token authenticated).
 // ---------------------------------------------------------------------------
 
+// One operation is named after a type of this namespace, so the enumeration is declared in a scope
+// of its own; it stays a member of incast.
+inline namespace control_opcodes {
+
 enum class ControlOpcode : std::uint32_t {
     Status = 1,
     AdvanceEpoch = 2,
     Shutdown = 3,
     RevokeAll = 4,
 };
+
+}  // inline namespace control_opcodes
 
 struct ControlRequest {
     ControlOpcode opcode = ControlOpcode::Status;
@@ -192,6 +198,10 @@ private:
 // ---------------------------------------------------------------------------
 // Coordinator.
 // ---------------------------------------------------------------------------
+
+// Leases the coordinator keeps at the same time. Expired, superseded and revoked
+// leases give their place back before a new claim is refused.
+inline constexpr std::size_t kMaxLeases = 4096;
 
 struct CoordinatorConfig {
     std::uint16_t port = 0;                 // 0 selects an ephemeral port
@@ -254,11 +264,22 @@ public:
 
 private:
     [[nodiscard]] Status handle_connection(FramedChannel& channel);
+    [[nodiscard]] Status serve_frames(FramedChannel& channel);
+    // Sends an answer and counts it. Must be called without a lock.
+    [[nodiscard]] Status reply(FramedChannel& channel, const Frame& frame);
+    // Tells the peer why its connection or its last frame is refused.
+    [[nodiscard]] Status refuse(FramedChannel& channel, const Error& error);
+    void end_session(const std::shared_ptr<FramedChannel>& channel);
+    [[nodiscard]] Status open_ledger();
     [[nodiscard]] Status handle_control(FramedChannel& channel, const ControlRequest& request);
     [[nodiscard]] Outcome<MessageLeaseGrant> grant_lease(const MessageLeaseRequest& request, Timestamp now);
     // Moves to the next epoch. The ledger is written first, and the epoch only
     // changes once that write has succeeded. Requires mutex_.
     [[nodiscard]] Status advance_epoch_locked();
+    // A live lease can still publish: it is neither revoked, nor expired, nor
+    // bound to an earlier epoch. Requires mutex_.
+    [[nodiscard]] bool live_locked(const LeaseRecord& record, Timestamp now) const;
+    [[nodiscard]] Timestamp lease_end(Timestamp now) const;
     // Joins the threads of sessions that have ended. Called by run() only.
     void reap_finished_sessions();
 
@@ -289,7 +310,8 @@ private:
     std::vector<std::thread> workers_{};
 
     std::atomic<bool> stopping_{false};
-    std::atomic<bool> running_{false};
+    std::atomic<bool> running_{false};   // between start() and the end of run()
+    std::atomic<bool> serving_{false};   // a thread is inside run()
 };
 
 // ---------------------------------------------------------------------------
@@ -329,6 +351,10 @@ public:
     [[nodiscard]] Status send_heartbeat();
 
     [[nodiscard]] bool fenced() const noexcept { return fenced_; }
+    // The reason the coordinator gave when it denied the last request. None when
+    // that request was granted, and when it failed without an answer, for example
+    // because the connection was lost.
+    [[nodiscard]] RefusalReason refusal() const noexcept { return refusal_; }
     [[nodiscard]] const MessageLeaseGrant& lease() const noexcept { return lease_; }
     [[nodiscard]] bool handshaken() const noexcept { return handshaken_; }
 
@@ -339,11 +365,17 @@ public:
     void close();
 
 private:
+    // Sends one request and returns its answer, which is of one of the two
+    // types. Anything else is an error and ends the connection.
+    [[nodiscard]] Outcome<Frame> exchange(const Frame& request, FrameType answer, FrameType other);
+    [[nodiscard]] Outcome<MessageLeaseGrant> exchange_for_lease(const Frame& request);
+
     WorkerConfig config_{};
     FramedChannel channel_{};
     EpochId epoch_{};
     bool handshaken_ = false;
     bool fenced_ = false;
+    RefusalReason refusal_ = RefusalReason::None;
     std::uint64_t sequence_ = 0;
     MessageLeaseGrant lease_{};
 };

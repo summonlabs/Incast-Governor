@@ -28,8 +28,9 @@ Status GovernorPolicy::validate() const {
     if (!sync.sync_window_bound.positive()) {
         return fail(ErrorCode::OutOfRange, "sync_window_bound must be positive");
     }
-    if (sync.sync_index_threshold_bp > BasisPoints::kMax ||
-        sync.min_aggregate_share_bp > BasisPoints::kMax) {
+    // Both are parts of a whole: above 10000 (100%) no population could ever be
+    // called synchronized, and the detection would be switched off unnoticed.
+    if (sync.sync_index_threshold_bp > 10000 || sync.min_aggregate_share_bp > 10000) {
         return fail(ErrorCode::OutOfRange, "synchronization thresholds exceed the ratio domain");
     }
 
@@ -44,6 +45,15 @@ Status GovernorPolicy::validate() const {
     }
     if (pressure_policy.risk_oversubscription_bp == 0) {
         return fail(ErrorCode::OutOfRange, "risk_oversubscription_bp must be positive");
+    }
+    if (pressure_policy.collapse_oversubscription_bp > BasisPoints::kMax ||
+        pressure_policy.active_queue_pressure_bp > BasisPoints::kMax) {
+        return fail(ErrorCode::OutOfRange, "pressure thresholds exceed the ratio domain");
+    }
+    if (pressure_policy.drop_events_for_active == 0) {
+        // Zero drops would count as dropping, so every synchronized window
+        // would be an active incast.
+        return fail(ErrorCode::OutOfRange, "drop_events_for_active must be positive");
     }
 
     // Hysteresis requires a genuine separation between entry and exit bands.
@@ -69,6 +79,15 @@ Status GovernorPolicy::validate() const {
     }
     if (hysteresis.max_incident_windows == 0 || hysteresis.max_clean_windows == 0) {
         return fail(ErrorCode::OutOfRange, "hysteresis window bounds must be positive");
+    }
+    // The clean streak is counted no further than max_clean_windows. A dwell or
+    // a recovery that asks for more would never be reached.
+    if (hysteresis.min_dwell_windows - 1 > hysteresis.max_clean_windows) {
+        return fail(ErrorCode::OutOfRange, "min_dwell_windows cannot be reached within max_clean_windows");
+    }
+    if (recovery.enabled && recovery.required_clean_windows > hysteresis.max_clean_windows) {
+        return fail(ErrorCode::OutOfRange,
+                    "recovery required_clean_windows must not exceed max_clean_windows");
     }
 
     const MitigationBounds& bounds_policy = bounds;
@@ -97,6 +116,9 @@ Status GovernorPolicy::validate() const {
         return fail(ErrorCode::OutOfRange, "max_stagger_slots outside the supported bound");
     }
 
+    if (service_strength(protection.strongest_mitigable_class) >= kServiceClassCount) {
+        return fail(ErrorCode::OutOfRange, "strongest_mitigable_class is not a service class");
+    }
     if (protection.protected_floor_rate.bytes_per_second() != 0 && !enabled) {
         // A disabled policy may still carry a floor; this is not an error.
     }

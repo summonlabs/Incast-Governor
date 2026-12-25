@@ -175,6 +175,7 @@ struct ClassificationContext {
     IncidentKind prior_kind = IncidentKind::Unknown;
     std::uint32_t incident_streak = 0;
     std::uint32_t clean_streak = 0;
+    std::uint32_t lower_streak = 0;  // Classification::lower_streak of the previous window
 };
 
 struct Classification {
@@ -190,6 +191,10 @@ struct Classification {
     SynchronizationEvidence synchronization{};
     std::vector<SenderContribution> contributions{};
     std::vector<std::string> notes{};
+
+    // Consecutive windows, this one included, below the prior classification.
+    // Zero as soon as a window reaches it again.
+    std::uint32_t lower_streak = 0;
 };
 
 struct AuthorityCheck {
@@ -210,6 +215,11 @@ struct AuthorityCheck {
 // never penalized because the governor cannot prove which live sender the
 // identifier belongs to.
 [[nodiscard]] std::vector<SenderCollision> detect_collisions(const EvidenceBundle& bundle);
+
+// The affected queue: the most pressurized observation, by the smaller queue
+// identity among equals. A queue that states no capacity of its own is measured
+// against the queue capacity of the destination. Null without an observation.
+[[nodiscard]] const QueueObservation* most_pressurized_queue(const EvidenceBundle& bundle) noexcept;
 
 // ---------------------------------------------------------------------------
 // Detection entry points. Both are pure: identical inputs produce identical

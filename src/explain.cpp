@@ -43,6 +43,30 @@ void append_boolean(std::string& buffer, std::string_view key, bool value, bool&
     append_field(buffer, key, value ? std::string("true") : std::string("false"), first);
 }
 
+// Length of the well-formed UTF-8 sequence that starts at `index`, 0 when there
+// is none.
+[[nodiscard]] std::size_t utf8_sequence(std::string_view text, std::size_t index) noexcept {
+    const auto at = [&text](std::size_t position) { return static_cast<unsigned char>(text[position]); };
+    const unsigned char lead = at(index);
+    if (lead < 0x80) return 1;
+    const std::size_t length = lead >= 0xC2 && lead <= 0xDF ? 2 : (lead >= 0xE0 && lead <= 0xEF ? 3 : 4);
+    if (lead < 0xC2 || lead > 0xF4 || text.size() - index < length) return 0;
+    // The second byte excludes overlong forms, surrogates and values past U+10FFFF.
+    const unsigned char low = lead == 0xE0 ? 0xA0 : (lead == 0xF0 ? 0x90 : 0x80);
+    const unsigned char high = lead == 0xED ? 0x9F : (lead == 0xF4 ? 0x8F : 0xBF);
+    if (at(index + 1) < low || at(index + 1) > high) return 0;
+    for (std::size_t offset = 2; offset < length; ++offset) {
+        if (at(index + offset) < 0x80 || at(index + offset) > 0xBF) return 0;
+    }
+    return length;
+}
+
+// Upper bound of what one listed contributor adds to a rendering: its keys, its
+// numbers at full width and its disposition.
+[[nodiscard]] std::size_t contributor_bytes(const SenderContribution& contribution) noexcept {
+    return contribution.disposition.size() + 400;
+}
+
 }  // namespace
 
 std::string json_escape(std::string_view text) {
@@ -64,7 +88,15 @@ std::string json_escape(std::string_view text) {
                     result.push_back(hex[(character >> 4) & 0x0F]);
                     result.push_back(hex[character & 0x0F]);
                 } else {
-                    result.push_back(static_cast<char>(character));
+                    const std::size_t length = utf8_sequence(text, index);
+                    if (length == 0) {
+                        result.append("\\ufffd");
+                    } else if (index + length > limit) {
+                        return result;  // never cut inside a character
+                    } else {
+                        result.append(text.substr(index, length));
+                        index += length - 1;
+                    }
                 }
                 break;
         }
@@ -74,10 +106,10 @@ std::string json_escape(std::string_view text) {
 
 std::size_t Explanation::approximate_bytes() const noexcept {
     std::size_t total = headline.size() + refusal_detail.size();
-    for (const auto& note : notes) total += note.size();
-    for (const auto& exception : protected_exceptions) total += exception.size();
-    for (const auto& contribution : top_contributors) total += contribution.disposition.size() + 96;
-    total += 2048;  // fixed field surface
+    for (const auto& note : notes) total += note.size() + 8;
+    for (const auto& exception : protected_exceptions) total += exception.size() + 8;
+    for (const auto& contribution : top_contributors) total += contributor_bytes(contribution);
+    total += 4096;  // fixed field surface
     return total;
 }
 
@@ -300,6 +332,17 @@ std::string Explanation::render_json() const {
     append_boolean(json, "authority_protected_floor_preserved", authority.protected_floor_preserved, first);
     append_boolean(json, "authority_recovery_policy_present", authority.recovery_policy_present, first);
     append_boolean(json, "authority_clamped", authority.clamped, first);
+    append_string(json, "authority_refusal_detail", authority.refusal_detail, first);
+    append_boolean(json, "authority_policy_enabled", authority.policy_enabled, first);
+    append_boolean(json, "authority_policy_generation_bound", authority.policy_generation_bound, first);
+    append_boolean(json, "authority_event_bound", authority.event_bound, first);
+    append_boolean(json, "authority_destination_bound", authority.destination_bound, first);
+    append_boolean(json, "authority_window_bound", authority.window_bound, first);
+    append_boolean(json, "authority_epoch_bound", authority.epoch_bound, first);
+    append_boolean(json, "authority_boot_bound", authority.boot_bound, first);
+    append_boolean(json, "authority_lease_bound", authority.lease_bound, first);
+    append_boolean(json, "authority_provenance_bound", authority.provenance_bound, first);
+    append_boolean(json, "authority_bounds_respected", authority.bounds_respected, first);
 
     if (!first) json.push_back(',');
     first = false;
@@ -437,6 +480,20 @@ Explanation build_explanation(const Decision& decision,
     if (explanation.notes.empty() && decision.kind == IncidentKind::Unknown) {
         explanation.notes.push_back(std::string("classification is UNKNOWN: ") +
                                     std::string(to_string(decision.refusal)));
+    }
+
+    // The byte bound holds whatever number of contributors is configured: the
+    // lowest-ranked ones are left out, and the explanation says so.
+    const std::size_t ranked = explanation.top_contributors.size();
+    std::size_t total = explanation.approximate_bytes() + 128;  // room for the note
+    while (total > kMaxExplanationBytes && !explanation.top_contributors.empty()) {
+        total -= contributor_bytes(explanation.top_contributors.back());
+        explanation.top_contributors.pop_back();
+    }
+    if (explanation.top_contributors.size() < ranked && explanation.notes.size() < kMaxExplanationNotes) {
+        explanation.notes.push_back("explanation bounded: " +
+                                    format_u64(explanation.top_contributors.size()) + " of " +
+                                    format_u64(ranked) + " ranked contributors listed");
     }
     return explanation;
 }

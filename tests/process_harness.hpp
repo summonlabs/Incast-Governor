@@ -50,7 +50,6 @@ private:
     void* process_ = nullptr;
     void* thread_ = nullptr;
     void* read_handle_ = nullptr;
-    void* write_handle_ = nullptr;
     int exit_code_ = 0;
     bool reaped_ = false;
 #else

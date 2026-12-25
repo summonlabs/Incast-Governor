@@ -166,6 +166,13 @@ public:
     [[nodiscard]] bool valid() const noexcept { return connection_.valid(); }
     void close();
     void shutdown();
+
+    // Ends the conversation without losing what was sent last. A socket that is closed while bytes
+    // of the peer are still unread is reset, and the reset takes the last answer with it. finish()
+    // closes the sending direction and discards what still arrives until the peer closes;
+    // shutdown() from another thread ends the wait. finish_sending() only does the first half.
+    void finish();
+    void finish_sending();
     [[nodiscard]] const net::Connection& connection() const noexcept { return connection_; }
 
     [[nodiscard]] std::uint64_t frames_sent() const noexcept { return frames_sent_; }

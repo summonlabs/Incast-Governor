@@ -55,7 +55,8 @@ Outcome<std::uint16_t> Reader::u16() {
     if (!require(2)) return Error{ErrorCode::TruncatedInput, "u16 beyond end"};
     std::uint16_t value = 0;
     for (int index = 0; index < 2; ++index) {
-        value |= static_cast<std::uint16_t>(static_cast<std::uint8_t>(data_[position_++])) << (index * 8);
+        value = static_cast<std::uint16_t>(
+            value | (static_cast<std::uint8_t>(data_[position_++]) << (index * 8)));
     }
     return value;
 }
@@ -87,6 +88,7 @@ Outcome<std::int64_t> Reader::i64() {
 Outcome<bool> Reader::boolean() {
     auto value = u8();
     if (!value) return value.error();
+    if (value.value() > 1) return Error{ErrorCode::MalformedInput, "boolean is neither 0 nor 1"};
     return value.value() != 0;
 }
 

@@ -4,7 +4,7 @@
 
 #include "incast/state.hpp"
 
-#include <cstring>
+#include <unordered_set>
 
 namespace incast {
 namespace {
@@ -39,6 +39,8 @@ void encode_mutation_flags(codec::Writer& writer, const MitigationIntent& intent
     if (intent.continues_prior) flags |= 1u << 5;
     writer.u16(flags);
 }
+
+inline constexpr std::uint16_t kKnownMutationFlags = (1u << 6) - 1u;
 
 void decode_mutation_flags(std::uint16_t flags, MitigationIntent& intent) {
     intent.bounded = (flags & (1u << 0)) != 0;
@@ -135,6 +137,15 @@ Outcome<MitigationIntent> decode_intent(std::span<const std::byte> bytes) {
         destination = value.value();
         return ok_status();
     };
+    const auto read_bp = [&reader](BasisPoints& destination) -> Status {
+        auto value = reader.u32();
+        if (!value) return fail(value.error().code, value.error().detail);
+        if (value.value() > BasisPoints::kMax) {
+            return fail(ErrorCode::CorruptState, "basis points are outside their range");
+        }
+        destination = BasisPoints{value.value()};
+        return ok_status();
+    };
 
     std::uint64_t raw = 0;
     Status status = ok_status();
@@ -177,12 +188,9 @@ Outcome<MitigationIntent> decode_intent(std::span<const std::byte> bytes) {
     intent.duration = Duration{signed_value};
 
     std::uint32_t small = 0;
-    status = read_u32(small); if (!status) return status.error();
-    intent.reduction_bp = BasisPoints{small};
-    status = read_u32(small); if (!status) return status.error();
-    intent.admission_reduction_bp = BasisPoints{small};
-    status = read_u32(small); if (!status) return status.error();
-    intent.aggregate_reduction_bp = BasisPoints{small};
+    status = read_bp(intent.reduction_bp); if (!status) return status.error();
+    status = read_bp(intent.admission_reduction_bp); if (!status) return status.error();
+    status = read_bp(intent.aggregate_reduction_bp); if (!status) return status.error();
 
     status = read_u64(raw); if (!status) return status.error();
     intent.headroom_bytes = Bytes{raw};
@@ -235,6 +243,9 @@ Outcome<MitigationIntent> decode_intent(std::span<const std::byte> bytes) {
 
     auto flags = reader.u16();
     if (!flags) return flags.error();
+    if (flags.value() > kKnownMutationFlags) {
+        return Error{ErrorCode::CorruptState, "intent carries unknown flags"};
+    }
     decode_mutation_flags(flags.value(), intent);
 
     if (!reader.exhausted()) {
@@ -298,6 +309,15 @@ Outcome<Intervention> decode_intervention(std::span<const std::byte> bytes) {
         destination = value.value();
         return ok_status();
     };
+    const auto read_bp = [&reader](BasisPoints& destination) -> Status {
+        auto value = reader.u32();
+        if (!value) return fail(value.error().code, value.error().detail);
+        if (value.value() > BasisPoints::kMax) {
+            return fail(ErrorCode::CorruptState, "basis points are outside their range");
+        }
+        destination = BasisPoints{value.value()};
+        return ok_status();
+    };
 
     std::uint64_t raw = 0;
     Status status = ok_status();
@@ -345,8 +365,7 @@ Outcome<Intervention> decode_intervention(std::span<const std::byte> bytes) {
     intervention.last_relaxed_at = Timestamp{signed_value};
 
     std::uint32_t small = 0;
-    status = read_u32(small); if (!status) return status.error();
-    intervention.applied_reduction_bp = BasisPoints{small};
+    status = read_bp(intervention.applied_reduction_bp); if (!status) return status.error();
     status = read_u32(small); if (!status) return status.error();
     intervention.relax_steps = small;
     status = read_u32(small); if (!status) return status.error();
@@ -473,6 +492,9 @@ Outcome<GovernorState> decode_state(std::span<const std::byte> bytes) {
     if (header.remaining() < length.value()) {
         return Error{ErrorCode::TruncatedInput, "state payload is truncated"};
     }
+    if (header.remaining() > length.value()) {
+        return Error{ErrorCode::MalformedInput, "trailing bytes after the state container"};
+    }
     const auto payload = bytes.subspan(header.position(), length.value());
     if (crc32c(payload.data(), payload.size()) != checksum.value()) {
         return Error{ErrorCode::ChecksumMismatch, "state payload failed its integrity check"};
@@ -499,8 +521,23 @@ Outcome<GovernorState> decode_state(std::span<const std::byte> bytes) {
         destination = value.value();
         return ok_status();
     };
+    const auto read_bp = [&reader](BasisPoints& destination) -> Status {
+        auto value = reader.u32();
+        if (!value) return fail(value.error().code, value.error().detail);
+        if (value.value() > BasisPoints::kMax) {
+            return fail(ErrorCode::CorruptState, "basis points are outside their range");
+        }
+        destination = BasisPoints{value.value()};
+        return ok_status();
+    };
     const auto read_u8 = [&reader](std::uint8_t& destination) -> Status {
         auto value = reader.u8();
+        if (!value) return fail(value.error().code, value.error().detail);
+        destination = value.value();
+        return ok_status();
+    };
+    const auto read_flag = [&reader](bool& destination) -> Status {
+        auto value = reader.boolean();
         if (!value) return fail(value.error().code, value.error().detail);
         destination = value.value();
         return ok_status();
@@ -537,21 +574,17 @@ Outcome<GovernorState> decode_state(std::span<const std::byte> bytes) {
     state.next_intervention_generation = InterventionGeneration{raw};
 
     std::uint8_t flag = 0;
-    status = read_u8(flag); if (!status) return status.error();
-    state.requires_revalidation = flag != 0;
-    status = read_u8(flag); if (!status) return status.error();
-    state.restored_from_durable = flag != 0;
+    status = read_flag(state.requires_revalidation); if (!status) return status.error();
+    status = read_flag(state.restored_from_durable); if (!status) return status.error();
     status = read_u32(state.restore_count); if (!status) return status.error();
 
-    status = read_u8(flag); if (!status) return status.error();
-    state.recovery.tracking = flag != 0;
+    status = read_flag(state.recovery.tracking); if (!status) return status.error();
     status = read_i64(signed_value); if (!status) return status.error();
     state.recovery.since = Timestamp{signed_value};
     status = read_u32(state.recovery.clean_windows); if (!status) return status.error();
     status = read_u32(state.recovery.incident_windows); if (!status) return status.error();
     status = read_u64(state.recovery.drops_during_recovery); if (!status) return status.error();
-    status = read_u8(flag); if (!status) return status.error();
-    state.recovery.capacity_revalidated = flag != 0;
+    status = read_flag(state.recovery.capacity_revalidated); if (!status) return status.error();
 
     status = read_u64(raw); if (!status) return status.error();
     state.last_sequence_boot = BootIncarnation{raw};
@@ -585,14 +618,10 @@ Outcome<GovernorState> decode_state(std::span<const std::byte> bytes) {
             return Error{ErrorCode::CorruptState, "history carries an unknown severity"};
         }
         record.severity = static_cast<Severity>(flag);
-        std::uint32_t small = 0;
-        status = read_u32(small); if (!status) return status.error();
-        record.oversubscription_bp = BasisPoints{small};
-        status = read_u32(small); if (!status) return status.error();
-        record.queue_pressure_bp = BasisPoints{small};
+        status = read_bp(record.oversubscription_bp); if (!status) return status.error();
+        status = read_bp(record.queue_pressure_bp); if (!status) return status.error();
         status = read_u32(record.active_senders); if (!status) return status.error();
-        status = read_u8(flag); if (!status) return status.error();
-        record.authoritative = flag != 0;
+        status = read_flag(record.authoritative); if (!status) return status.error();
         state.history.push_back(record);
     }
 
@@ -601,6 +630,7 @@ Outcome<GovernorState> decode_state(std::span<const std::byte> bytes) {
         return Error{ErrorCode::OversizedInput, "state intervention table exceeds the supported bound"};
     }
     state.interventions.reserve(count);
+    std::unordered_set<std::uint64_t> identities;
     for (std::uint32_t index = 0; index < count; ++index) {
         std::uint32_t entry_length = 0;
         status = read_u32(entry_length); if (!status) return status.error();
@@ -613,11 +643,18 @@ Outcome<GovernorState> decode_state(std::span<const std::byte> bytes) {
         const std::span<const std::byte> slice(payload.data() + reader.position(), entry_length);
         auto intervention = decode_intervention(slice);
         if (!intervention) return intervention.error();
+        if (!identities.insert(intervention.value().id.value()).second) {
+            return Error{ErrorCode::CorruptState, "state carries one intervention identity twice"};
+        }
         state.interventions.push_back(intervention.value());
         // Advance the reader past the consumed intervention bytes.
         std::vector<std::byte> skip(entry_length);
         status = reader.raw(skip.data(), entry_length);
         if (!status) return status.error();
+    }
+
+    if (!reader.exhausted()) {
+        return Error{ErrorCode::MalformedInput, "trailing bytes after the encoded state"};
     }
 
     const Status validation = state.validate();

@@ -31,7 +31,6 @@ bool is_legal_transition(InterventionState from, InterventionState to) noexcept 
                    to == InterventionState::Fenced || to == InterventionState::Refused ||
                    to == InterventionState::Expired;
         case InterventionState::Retired:
-            return to == InterventionState::Revalidating;
         case InterventionState::Fenced:
         case InterventionState::Refused:
         case InterventionState::Expired:
@@ -156,6 +155,25 @@ RecoveryVerdict evaluate_recovery(const RecoveryPolicy& policy,
     verdict.relax = true;
     verdict.step_bp = BasisPoints{0};
     verdict.detail.assign("recovery criteria satisfied");
+    return verdict;
+}
+
+RecoveryVerdict evaluate_recovery(const RecoveryPolicy& policy,
+                                  const RecoveryTracker& tracker,
+                                  const FanInMetrics& metrics,
+                                  bool policy_enabled,
+                                  Timestamp now) {
+    RecoveryVerdict verdict = evaluate_recovery(policy, tracker, metrics, policy_enabled);
+    if (!verdict.relax || !policy.dwell.positive()) return verdict;
+    const bool measurable = tracker.since.valid() && now.valid() && now >= tracker.since;
+    const std::uint64_t elapsed = measurable ? static_cast<std::uint64_t>(now.nanos()) -
+                                                   static_cast<std::uint64_t>(tracker.since.nanos())
+                                             : 0;
+    if (elapsed < static_cast<std::uint64_t>(policy.dwell.nanos())) {
+        verdict.relax = false;
+        verdict.reason = RefusalReason::NoIncident;
+        verdict.detail.assign("recovery dwell has not elapsed");
+    }
     return verdict;
 }
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 
 namespace incast {
 namespace {
@@ -17,8 +18,15 @@ namespace {
     return static_cast<std::uint32_t>(value);
 }
 
-[[nodiscard]] std::uint64_t apply_bp(std::uint64_t amount, std::uint32_t basis_points) {
-    return saturating_mul(amount, basis_points) / 10000ULL;
+[[nodiscard]] std::uint64_t apply_bp(std::uint64_t amount, std::uint64_t basis_points) {
+    return scaled_quotient(amount, basis_points, 10000ULL);
+}
+
+// The smallest reduction, in basis points of the offer, that removes at least
+// the required amount.
+[[nodiscard]] std::uint64_t reduction_needed_bp(std::uint64_t required, std::uint64_t offer) {
+    const std::uint64_t rounded_down = scaled_quotient(required, 10000ULL, offer);
+    return apply_bp(offer, rounded_down) < required ? saturating_add(rounded_down, 1) : rounded_down;
 }
 
 [[nodiscard]] std::int64_t clamp_nanos(std::int64_t value, std::int64_t low, std::int64_t high) {
@@ -44,6 +52,15 @@ namespace {
         text.append(detail);
     }
     return text;
+}
+
+// True while an earlier intent still applies: the same epoch, boot, lease and
+// policy, and not past its horizon. Anything else has to be revalidated and is
+// derived from the present evidence alone.
+[[nodiscard]] bool in_force(const MitigationIntent* prior, const MitigationIntent& bound, Timestamp now) {
+    return prior != nullptr && prior->active() && !prior->expired_at(now) && prior->epoch == bound.epoch &&
+           prior->boot == bound.boot && prior->lease == bound.lease && prior->policy == bound.policy &&
+           prior->policy_generation == bound.policy_generation;
 }
 
 }  // namespace
@@ -153,36 +170,32 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
     authority.recovery_policy_present = policy.recovery.enabled;
 
     MitigationIntent& intent = result.intent;
-    intent.intervention = request.intervention;
-    intent.generation = request.generation;
-    intent.event = bundle.event;
-    intent.event_generation = bundle.event_generation;
-    intent.destination = bundle.destination;
-    intent.destination_generation = bundle.destination_generation;
-    intent.window = bundle.window;
-    intent.window_generation = bundle.window_generation;
-    intent.policy = policy.id;
-    intent.policy_generation = policy.generation;
-    intent.epoch = bundle.epoch;
-    intent.boot = bundle.boot;
-    intent.worker = bundle.worker;
-    intent.lease = bundle.lease;
-    intent.issued_at = request.issued_at.valid() ? request.issued_at : bundle.now;
-    {
-        // The affected queue is the most pressurized observation, matching the
-        // metric-selection rule used by the detector.
-        std::uint64_t worst = 0;
-        bool have = false;
-        for (const auto& queue : bundle.queues) {
-            const auto pressure = ratio_bp(queue.occupancy.count(), queue.capacity.count());
-            if (!have || pressure.value() > worst || (pressure.value() == worst && queue.queue < intent.queue)) {
-                have = true;
-                worst = pressure.value();
-                intent.queue = queue.queue;
-                intent.resource = queue.resource;
-            }
-        }
-        if (!have) intent.resource = bundle.capacity.resource;
+    // An intent is always bound to the evidence and the policy that authorize
+    // it, also when it carries on the magnitude of an earlier one.
+    const auto bind_intent = [&]() {
+        intent.intervention = request.intervention;
+        intent.generation = request.generation;
+        intent.event = bundle.event;
+        intent.event_generation = bundle.event_generation;
+        intent.destination = bundle.destination;
+        intent.destination_generation = bundle.destination_generation;
+        intent.window = bundle.window;
+        intent.window_generation = bundle.window_generation;
+        intent.policy = policy.id;
+        intent.policy_generation = policy.generation;
+        intent.epoch = bundle.epoch;
+        intent.boot = bundle.boot;
+        intent.worker = bundle.worker;
+        intent.lease = bundle.lease;
+        intent.issued_at = request.issued_at.valid() ? request.issued_at : bundle.now;
+    };
+    bind_intent();
+    if (const QueueObservation* worst = most_pressurized_queue(bundle); worst != nullptr) {
+        // The affected queue is the one the detector measured.
+        intent.queue = worst->queue;
+        intent.resource = worst->resource;
+    } else {
+        intent.resource = bundle.capacity.resource;
     }
     intent.protected_offered = classification.metrics.protected_offered;
     intent.protected_floor = policy.protection.protected_floor_rate.bytes_per_second() != 0
@@ -228,6 +241,8 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
 
     const auto& bounds = policy.bounds;
     const auto& metrics = classification.metrics;
+    const bool sender_scope_allowed = !(metrics.population_saturated &&
+                                        policy.protection.refuse_sender_scope_when_population_saturated);
 
     // Recovery: relaxation of a live intervention is only reachable through an
     // explicit recovery policy and an explicit recovery step.
@@ -246,6 +261,24 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
             result.notes.emplace_back("no relaxation: no live intervention");
             return result;
         }
+        if (!request.recovery_relaxation_permitted) {
+            authority.intervention_authorized = false;
+            authority.refusal = RefusalReason::AwaitingRecoveryPolicy;
+            authority.refusal_detail.assign("recovery criteria are not satisfied; intervention holds");
+            result.notes.emplace_back("no relaxation: recovery criteria are not satisfied");
+            return result;
+        }
+        if (!sender_scope_allowed && !request.prior->penalized_senders.empty()) {
+            // Neither a step that still names senders nor their release: the
+            // intervention stays as it is and lapses at its horizon.
+            intent = MitigationIntent{};
+            authority.intervention_authorized = false;
+            authority.refusal = RefusalReason::NoMitigablePopulation;
+            authority.refusal_detail.assign(
+                "a clipped population proves no sender penalizable; the intervention holds until its horizon");
+            result.notes.emplace_back("no relaxation: sender-scoped penalization is not authorized");
+            return result;
+        }
         const std::uint32_t step = request.recovery_step_bp.value() != 0
                                        ? request.recovery_step_bp.value()
                                        : std::max<std::uint32_t>(bounds.min_reduction_bp,
@@ -253,10 +286,15 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
         const std::uint32_t prior_reduction = request.prior->reduction_bp.value();
         if (prior_reduction <= step || prior_reduction - step < bounds.min_reduction_bp) {
             intent = *request.prior;
+            bind_intent();
             intent.kind = MitigationKind::None;
             intent.scope = MitigationScope::None;
             intent.reduction_bp = BasisPoints{0};
             intent.admission_reduction_bp = BasisPoints{0};
+            intent.aggregate_reduction_bp = BasisPoints{0};
+            intent.required_reduction = Rate{};
+            intent.achievable_reduction = Rate{};
+            intent.resulting_offered = metrics.aggregate_offered;
             intent.headroom_bytes = Bytes{0};
             intent.stagger_slots = 0;
             intent.penalized_senders.clear();
@@ -264,28 +302,33 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
             intent.relaxes_prior = true;
             intent.continues_prior = false;
             intent.duration = bounds.min_duration;
-            intent.issued_at = request.issued_at.valid() ? request.issued_at : bundle.now;
-            intent.expires_at = Timestamp{intent.issued_at.nanos() + intent.duration.nanos()};
+            intent.expires_at = saturating_after(intent.issued_at, intent.duration);
             intent.insufficient = false;
             intent.escalating = false;
             authority.intervention_authorized = true;
+            authority.refusal = RefusalReason::None;
             authority.protected_floor_preserved = true;
             result.notes.emplace_back("recovery complete: intervention retired under the recovery policy");
             return result;
         }
         intent = *request.prior;
-        intent.kind = request.prior->kind;
-        intent.scope = request.prior->scope;
+        bind_intent();
         intent.reduction_bp = BasisPoints{prior_reduction - step};
         intent.relaxes_prior = true;
         intent.continues_prior = true;
-        intent.affected_classes = request.prior->affected_classes;
-        intent.penalized_senders = request.prior->penalized_senders;
-        intent.issued_at = request.issued_at.valid() ? request.issued_at : bundle.now;
         authority.intervention_authorized = true;
+        authority.refusal = RefusalReason::None;
         authority.protected_floor_preserved = true;
         static_cast<void>(clamp_to_bounds(intent, bounds));
-        intent.expires_at = Timestamp{intent.issued_at.nanos() + intent.duration.nanos()};
+        // The relaxed intent removes the matching part of what the earlier one did.
+        const std::uint64_t offered = metrics.aggregate_offered.bytes_per_second();
+        const std::uint64_t removed =
+            std::min(offered, scaled_quotient(request.prior->achievable_reduction.bytes_per_second(),
+                                              intent.reduction_bp.value(), prior_reduction));
+        intent.achievable_reduction = Rate{removed};
+        intent.resulting_offered = Rate{offered - removed};
+        intent.aggregate_reduction_bp = ratio_bp(removed, offered);
+        intent.expires_at = saturating_after(intent.issued_at, intent.duration);
         authority.clamped = intent.clamped;
         result.notes.emplace_back("recovery step applied: reduction relaxed under the recovery policy");
         return result;
@@ -302,21 +345,34 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
     std::uint64_t required = aggregate > target ? aggregate - target : 0;
     intent.required_reduction = Rate{required};
 
-    const bool sender_scope_allowed = !(metrics.population_saturated &&
-                                        policy.protection.refuse_sender_scope_when_population_saturated);
-
     std::uint64_t mitigable_offer = 0;
     std::vector<SenderIdentity> penalized;
     std::vector<ServiceClass> classes;
     if (sender_scope_allowed) {
+        std::vector<const SenderContribution*> candidates;
+        candidates.reserve(classification.contributions.size());
         for (const auto& contribution : classification.contributions) {
-            if (!contribution.mitigable) continue;
-            if (penalized.size() >= bounds.max_penalized_senders) break;
-            penalized.push_back(contribution.identity);
-            mitigable_offer = saturating_add(mitigable_offer, contribution.offered_rate.bytes_per_second());
-            if (std::find(classes.begin(), classes.end(), contribution.service) == classes.end()) {
-                classes.push_back(contribution.service);
+            if (contribution.mitigable) candidates.push_back(&contribution);
+        }
+        // The weakest classes carry the reduction first, each in rank order. A
+        // stronger class is reached only when the weaker ones cannot supply it.
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [](const SenderContribution* a, const SenderContribution* b) {
+                             return stronger_than(b->service, a->service);
+                         });
+        for (const SenderContribution* candidate : candidates) {
+            const bool new_class = classes.empty() || classes.back() != candidate->service;
+            if (new_class && !classes.empty() &&
+                apply_bp(mitigable_offer, bounds.max_reduction_bp) >= required) {
+                break;
             }
+            if (penalized.size() >= bounds.max_penalized_senders) {
+                intent.clamped = true;
+                break;
+            }
+            if (new_class) classes.push_back(candidate->service);
+            penalized.push_back(candidate->identity);
+            mitigable_offer = saturating_add(mitigable_offer, candidate->offered_rate.bytes_per_second());
         }
     }
 
@@ -336,7 +392,14 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
                     : metrics.queue_capacity.count() / 4;
             intent.headroom_bytes = Bytes{std::min<std::uint64_t>(headroom_needed,
                                                                   bounds.max_headroom_bytes.count())};
-            intent.stagger_slots = clamp_bp(metrics.active_senders, 1, bounds.max_stagger_slots);
+            intent.clamped = headroom_needed > bounds.max_headroom_bytes.count();
+            // Staggering at queue scope names no sender, so nothing in it keeps
+            // it away from protected or collided ones. It is requested only when
+            // the population is known to hold none of them.
+            if (sender_scope_allowed && metrics.protected_senders == 0 && metrics.collided_senders == 0) {
+                intent.stagger_slots = clamp_bp(metrics.active_senders, 1, bounds.max_stagger_slots);
+                intent.clamped = intent.clamped || metrics.active_senders > bounds.max_stagger_slots;
+            }
             authority.intervention_authorized = true;
         } else {
             authority.intervention_authorized = false;
@@ -346,9 +409,9 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
             return result;
         }
     } else if (sender_scope_allowed && mitigable_offer > 0) {
-        const std::uint64_t needed_bp = saturating_mul(required, 10000ULL) / mitigable_offer +
-                                        ((saturating_mul(required, 10000ULL) % mitigable_offer) != 0 ? 1 : 0);
+        const std::uint64_t needed_bp = reduction_needed_bp(required, mitigable_offer);
         reduction_bp = clamp_bp(needed_bp, bounds.min_reduction_bp, bounds.max_reduction_bp);
+        intent.clamped = intent.clamped || needed_bp > reduction_bp;
         achievable = apply_bp(mitigable_offer, reduction_bp);
         intent.kind = kind == IncidentKind::ActiveIncast ? MitigationKind::PriorityAwareRateReduction
                                                          : MitigationKind::SenderStaggering;
@@ -372,9 +435,10 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
         const std::uint64_t reducible = metrics.penalizable_offered.bytes_per_second();
         const std::uint64_t divisor = aggregate == 0 ? 1 : aggregate;
         const std::uint64_t wanted = std::min(required, reducible);
-        const std::uint64_t ceiling_bp = saturating_mul(reducible, 10000ULL) / divisor;
+        const std::uint64_t ceiling_bp = scaled_quotient(reducible, 10000ULL, divisor);
         if (wanted != 0 && ceiling_bp != 0) {
-            const std::uint64_t needed_bp = saturating_mul(wanted, 10000ULL) / divisor;
+            const std::uint64_t needed_bp = reduction_needed_bp(wanted, divisor);
+            intent.clamped = needed_bp > bounds.max_admission_reduction_bp;
             admission_bp = clamp_bp(needed_bp, std::min<std::uint32_t>(bounds.min_reduction_bp,
                                                                        bounds.max_admission_reduction_bp),
                                     bounds.max_admission_reduction_bp);
@@ -389,9 +453,61 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
                                  : "population saturated: sender-scoped penalization is not authorized");
     }
 
+    // An intervention in force relaxes only through a recovery step. While the
+    // incident lasts, a smaller need does not weaken it: it keeps its magnitude,
+    // for those of its senders that may still be named.
+    const bool standing = in_force(request.prior, intent, bundle.now);
+    if (standing) {
+        const MitigationIntent& prior = *request.prior;
+        std::vector<SenderIdentity> named;
+        std::vector<ServiceClass> named_classes;
+        std::uint64_t named_offer = 0;
+        if (sender_scope_allowed && !prior.penalized_senders.empty()) {
+            const std::unordered_set<SenderIdentity, SenderIdentityHash> earlier(
+                prior.penalized_senders.begin(), prior.penalized_senders.end());
+            for (const auto& contribution : classification.contributions) {
+                if (contribution.protected_obligation || contribution.collided) continue;
+                if (earlier.count(contribution.identity) == 0) continue;
+                named.push_back(contribution.identity);
+                named_offer = saturating_add(named_offer, contribution.offered_rate.bytes_per_second());
+                if (std::find(named_classes.begin(), named_classes.end(), contribution.service) ==
+                    named_classes.end()) {
+                    named_classes.push_back(contribution.service);
+                }
+            }
+        }
+        const std::uint64_t reducible = metrics.penalizable_offered.bytes_per_second();
+        const std::uint32_t kept_rate_bp = std::min(prior.reduction_bp.value(), bounds.max_reduction_bp);
+        const std::uint32_t kept_admission_bp = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::min(prior.admission_reduction_bp.value(), bounds.max_admission_reduction_bp),
+            scaled_quotient(reducible, 10000ULL, aggregate)));
+        const std::uint64_t by_rate = apply_bp(named_offer, kept_rate_bp);
+        const std::uint64_t by_admission = apply_bp(aggregate, kept_admission_bp);
+        if (by_rate > achievable && by_rate >= by_admission) {
+            intent.kind = prior.kind;
+            intent.scope = MitigationScope::SenderSet;
+            intent.penalized_senders = std::move(named);
+            intent.affected_classes = std::move(named_classes);
+            intent.stagger_slots = std::min(prior.stagger_slots, bounds.max_stagger_slots);
+            reduction_bp = kept_rate_bp;
+            admission_bp = 0;
+            achievable = by_rate;
+        } else if (by_admission > achievable) {
+            intent.kind = MitigationKind::TemporaryAdmissionReduction;
+            intent.scope = MitigationScope::Destination;
+            intent.penalized_senders.clear();
+            intent.affected_classes.clear();
+            intent.stagger_slots = 0;
+            reduction_bp = 0;
+            admission_bp = kept_admission_bp;
+            achievable = by_admission;
+        }
+    }
+
     intent.reduction_bp = BasisPoints{reduction_bp};
     intent.admission_reduction_bp = BasisPoints{admission_bp};
     intent.achievable_reduction = Rate{achievable};
+    intent.aggregate_reduction_bp = ratio_bp(achievable, aggregate);
 
     // Structural headroom relief accompanies active incast regardless of the
     // primary action, bounded by policy.
@@ -408,8 +524,16 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
 
     const std::int64_t weight = severity_weight(classification.severity);
     const std::int64_t span = bounds.max_duration.nanos() - bounds.min_duration.nanos();
-    const std::int64_t derived = bounds.min_duration.nanos() + (span * weight) / 4;
+    // Equal to min + span * weight / 4, without a product that could overflow.
+    const std::int64_t derived =
+        bounds.min_duration.nanos() + (span / 4) * weight + ((span % 4) * weight) / 4;
     intent.duration = Duration{clamp_nanos(derived, bounds.min_duration.nanos(), bounds.max_duration.nanos())};
+    if (standing) {
+        // The buffer relief and the horizon of what stands are not cut either.
+        intent.headroom_bytes = std::max(
+            intent.headroom_bytes, std::min(request.prior->headroom_bytes, bounds.max_headroom_bytes));
+        intent.duration = std::max(intent.duration, std::min(request.prior->duration, bounds.max_duration));
+    }
 
     intent.resulting_offered = Rate{aggregate >= achievable ? aggregate - achievable : 0};
     intent.continues_prior = request.prior != nullptr && request.prior->active();
@@ -456,7 +580,7 @@ SynthesisResult synthesize(const SynthesisRequest& request) {
     authority.refusal = RefusalReason::None;
     authority.refusal_detail.clear();
 
-    intent.expires_at = Timestamp{intent.issued_at.nanos() + intent.duration.nanos()};
+    intent.expires_at = saturating_after(intent.issued_at, intent.duration);
     return result;
 }
 

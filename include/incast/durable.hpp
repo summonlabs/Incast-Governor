@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -75,14 +77,20 @@ struct RecoveryReport {
 
 struct DurableConfig {
     std::filesystem::path directory{};
+    // Never above kMaxJournalRecordsBeforeSnapshot; a larger value counts as that.
     std::size_t max_journal_records_before_snapshot = kMaxJournalRecordsBeforeSnapshot;
     bool fsync_on_commit = true;
-    std::size_t max_state_bytes = 4u << 20;
+    std::size_t max_state_bytes = kMaxStateBytes;
 };
 
 // ---------------------------------------------------------------------------
 // DurableStore: validate -> bind authority -> plan -> journal -> verify ->
 // commit -> cleanup. A commit is only acknowledged after the record is durable.
+//
+// A state that recovery could not load again, or whose generation is older than
+// the durable one, is refused. A refused commit leaves nothing in the journal.
+// The operations are serialised by an internal mutex, so that two commits made
+// at once are both whole.
 // ---------------------------------------------------------------------------
 
 class DurableStore {
@@ -98,7 +106,10 @@ public:
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
-    // Recovers durable state. Never restores liveness or authority.
+    // Recovers durable state. Never restores liveness or authority. Fails, and
+    // changes nothing, when a file is there but cannot be read or was written in
+    // a newer format. The first write reads the directory the same way when this
+    // was not called before.
     [[nodiscard]] Outcome<RecoveryReport> recover();
 
     [[nodiscard]] Status commit(const GovernorState& state);
@@ -111,16 +122,28 @@ public:
     [[nodiscard]] const std::filesystem::path& journal_path() const noexcept { return journal_path_; }
 
 private:
-    [[nodiscard]] Status write_snapshot_atomic(const GovernorState& state);
-    [[nodiscard]] Status rotate_journal();
+    // All of these expect the mutex to be held.
+    [[nodiscard]] Outcome<RecoveryReport> recover_directory();
+    [[nodiscard]] Status ensure_recovered();
+    [[nodiscard]] Status check_state(std::span<const std::byte> encoded) const;
+    [[nodiscard]] Status append_record(JournalRecordType type, std::span<const std::byte> payload);
+    [[nodiscard]] Status write_record(std::span<const std::byte> record) const;
+    [[nodiscard]] Status undo_refused_append();
+    [[nodiscard]] Status install_snapshot(std::span<const std::byte> encoded);
+    [[nodiscard]] Status rotate_journal(std::span<const std::byte> first_record);
     [[nodiscard]] Status ensure_directory() const;
+    void forget_position();
 
+    std::mutex mutex_{};
     DurableConfig config_{};
     std::filesystem::path snapshot_path_{};
     std::filesystem::path journal_path_{};
-    std::string open_journal_{};   // journal file name currently appended to
     std::uint64_t journal_epoch_ = 0;
     std::uint64_t records_since_snapshot_ = 0;
+    std::uint64_t checkpoint_due_ = 0;       // record count at which a failed snapshot is tried again
+    std::uint64_t durable_generation_ = 0;   // generation of the newest durable state
+    std::optional<std::uintmax_t> refused_append_at_{};  // journal length before a refused append
+    bool recovered_ = false;                 // the directory was read, the members above hold
     bool open_ = false;
 };
 

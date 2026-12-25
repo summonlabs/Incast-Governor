@@ -186,6 +186,14 @@ struct RecoveryVerdict {
                                                 const FanInMetrics& metrics,
                                                 bool policy_enabled);
 
+// The same verdict at the instant `now`, which also enforces the recovery dwell:
+// the clean streak must have lasted at least policy.dwell.
+[[nodiscard]] RecoveryVerdict evaluate_recovery(const RecoveryPolicy& policy,
+                                                const RecoveryTracker& tracker,
+                                                const FanInMetrics& metrics,
+                                                bool policy_enabled,
+                                                Timestamp now);
+
 }  // namespace incast
 
 #endif  // INCAST_LIFECYCLE_HPP

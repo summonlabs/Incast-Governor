@@ -5,6 +5,7 @@
 #include "incast/governor.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace incast {
@@ -21,43 +22,77 @@ namespace {
     return nullptr;
 }
 
-[[nodiscard]] const Intervention* find_live(const std::vector<Intervention>& interventions) {
-    for (const auto& intervention : interventions) {
-        if (intervention.live()) return &intervention;
-    }
-    return nullptr;
-}
-
 void trim_history(GovernorState& state, std::size_t max_history) {
-    if (max_history == 0) {
-        state.history.clear();
-        return;
-    }
-    if (state.history.size() > max_history) {
+    // Hysteresis compares every window with the one before it, so the last
+    // record is kept whatever the configured length is.
+    const std::size_t bound = std::clamp<std::size_t>(max_history, 1, kMaxWindowHistory);
+    if (state.history.size() > bound) {
         state.history.erase(state.history.begin(),
-                            state.history.begin() + static_cast<std::ptrdiff_t>(state.history.size() - max_history));
-    }
-    if (state.history.size() > kMaxWindowHistory) {
-        state.history.erase(state.history.begin(),
-                            state.history.begin() +
-                                static_cast<std::ptrdiff_t>(state.history.size() - kMaxWindowHistory));
+                            state.history.begin() + static_cast<std::ptrdiff_t>(state.history.size() - bound));
     }
 }
 
 void trim_interventions(GovernorState& state) {
     if (state.interventions.size() <= kMaxInterventions) return;
+    // Live interventions are retained, then the most recent terminal ones. The
+    // table keeps its order, oldest first, so the next trim finds the oldest too.
+    std::size_t excess = state.interventions.size() - kMaxInterventions;
     std::vector<Intervention> kept;
     kept.reserve(kMaxInterventions);
-    // Live interventions are retained first, then the most recent terminal ones.
-    for (const auto& intervention : state.interventions) {
-        if (intervention.live()) kept.push_back(intervention);
-    }
-    for (auto iterator = state.interventions.rbegin();
-         iterator != state.interventions.rend() && kept.size() < kMaxInterventions; ++iterator) {
-        if (iterator->live()) continue;
-        kept.push_back(*iterator);
+    for (auto& intervention : state.interventions) {
+        if (excess > 0 && !intervention.live()) {
+            excess -= 1;
+            continue;
+        }
+        kept.push_back(std::move(intervention));
     }
     state.interventions = std::move(kept);
+}
+
+// An expiry instant past the end of the clock stays at its end.
+[[nodiscard]] Timestamp expiry_after(Timestamp now, Duration duration) {
+    return Timestamp{checked_add(now.nanos(), duration.nanos())
+                         .value_or(std::numeric_limits<std::int64_t>::max())};
+}
+
+// A held or relaxed intent was derived from an earlier window, but the current
+// window decides who may still be named in it: a sender it shows as protected or
+// collided leaves the list, and a clipped population proves nobody penalizable.
+// Returns false when a sender-scoped intent has no provable sender left.
+[[nodiscard]] bool keep_penalizable_senders(MitigationIntent& intent,
+                                            const Classification& classification,
+                                            const GovernorPolicy& policy) {
+    if (intent.scope != MitigationScope::SenderSet) return true;
+    if (classification.metrics.population_saturated &&
+        policy.protection.refuse_sender_scope_when_population_saturated) {
+        return false;
+    }
+    std::vector<SenderId> excluded;
+    for (const auto& contribution : classification.contributions) {
+        if (contribution.protected_obligation || contribution.collided) {
+            excluded.push_back(contribution.identity.sender);
+        }
+    }
+    std::sort(excluded.begin(), excluded.end());
+    auto& senders = intent.penalized_senders;
+    senders.erase(std::remove_if(senders.begin(), senders.end(),
+                                 [&excluded](const SenderIdentity& identity) {
+                                     return std::binary_search(excluded.begin(), excluded.end(),
+                                                               identity.sender);
+                                 }),
+                  senders.end());
+    return !senders.empty();
+}
+
+// The explanation names the queue its pressure figures come from: the most
+// pressurized observation of this window, by the rule the detector uses.
+void name_affected_queue(Explanation& explanation, const EvidenceBundle& bundle) {
+    explanation.affected_queue = QueueId{};
+    explanation.affected_resource = bundle.capacity.resource;
+    if (const QueueObservation* worst = most_pressurized_queue(bundle); worst != nullptr) {
+        explanation.affected_queue = worst->queue;
+        explanation.affected_resource = worst->resource;
+    }
 }
 
 }  // namespace
@@ -105,8 +140,10 @@ Status Governor::configure_policy(const GovernorPolicy& policy, Timestamp now) {
 
     {
         const std::lock_guard<std::mutex> guard(mutex_);
+        // Other content under an unchanged generation is a policy change too.
         const bool generation_changed = state_.policy_generation != policy.generation ||
-                                        state_.policy != policy.id;
+                                        state_.policy != policy.id ||
+                                        config_.policy.digest() != policy.digest();
         config_.policy = policy;
         state_.policy = policy.id;
         state_.policy_generation = policy.generation;
@@ -125,6 +162,7 @@ Status Governor::configure_policy(const GovernorPolicy& policy, Timestamp now) {
                 }
             }
             state_.requires_revalidation = true;
+            state_.generation = StateGeneration{state_.generation.value() + 1};
         }
     }
     return ok_status();
@@ -152,6 +190,10 @@ Status Governor::bind_authority(EpochId epoch,
     if (!lease_expiry.valid()) return fail(ErrorCode::InvalidArgument, "lease expiry is absent");
 
     const std::lock_guard<std::mutex> guard(mutex_);
+    // Epochs only advance: an older one belongs to authority already superseded.
+    if (config_.epoch.valid() && epoch < config_.epoch) {
+        return fail(ErrorCode::StaleGeneration, "epoch is older than the bound authority");
+    }
     config_.epoch = epoch;
     config_.boot = boot;
     config_.worker = worker;
@@ -164,7 +206,7 @@ Status Governor::bind_authority(EpochId epoch,
 
 Decision Governor::evaluate(const EvidenceBundle& bundle) {
     Decision decision;
-    std::function<void(const Decision&)> observer;
+    std::shared_ptr<const std::function<void(const Decision&)>> observer;
     {
         const std::lock_guard<std::mutex> guard(mutex_);
         decision = evaluate_locked(bundle);
@@ -172,7 +214,7 @@ Decision Governor::evaluate(const EvidenceBundle& bundle) {
     }
     // The observer runs with no lock held: a progress callback can never
     // re-enter mutable governor state.
-    if (observer) observer(decision);
+    if (observer && *observer) (*observer)(decision);
     return decision;
 }
 
@@ -186,7 +228,32 @@ Status Governor::restore_state(const GovernorState& state) {
     if (!validation) return validation;
 
     const std::lock_guard<std::mutex> guard(mutex_);
+    if (config_.destination.valid() && state.destination.valid() && state.destination != config_.destination) {
+        return fail(ErrorCode::CorruptState, "restored state belongs to a different destination");
+    }
+    // What this governor has already issued, accepted or been bound to is never
+    // taken back by an older state: identities, evidence sequences and the
+    // destination generation only move forward.
+    const GovernorState prior = std::move(state_);
     state_ = state;
+    state_.generation = std::max(state_.generation, prior.generation);
+    state_.destination_generation = std::max(state_.destination_generation, prior.destination_generation);
+    state_.next_intervention_generation =
+        std::max(state_.next_intervention_generation, prior.next_intervention_generation);
+    for (const auto& intervention : state_.interventions) {
+        const std::uint64_t following = saturating_add(intervention.id.value(), 1);
+        state_.next_intervention_generation =
+            std::max(state_.next_intervention_generation, InterventionGeneration{following});
+    }
+    if (prior.last_sequence_boot.valid()) {
+        const bool same_source = prior.last_sequence_boot == state.last_sequence_boot;
+        state_.last_sequence_boot = prior.last_sequence_boot;
+        for (std::size_t index = 0; index < kEvidenceClassCount; ++index) {
+            state_.last_sequence[index] =
+                same_source ? std::max(prior.last_sequence[index], state.last_sequence[index])
+                            : prior.last_sequence[index];
+        }
+    }
     // Durable state never restores liveness, authority, freshness or leases.
     // The live binding is cleared as well, so a restored governor refuses every
     // decision until bind_authority re-establishes authority from the
@@ -201,6 +268,7 @@ Status Governor::restore_state(const GovernorState& state) {
     state_.recovery.reset();
     state_.incident_streak = 0;
     state_.clean_streak = 0;
+    state_.lower_streak = 0;
     state_.requires_revalidation = true;
     state_.restored_from_durable = true;
     state_.restore_count += 1;
@@ -217,14 +285,19 @@ Status Governor::restore_state(const GovernorState& state) {
 
 void Governor::reset() {
     const std::lock_guard<std::mutex> guard(mutex_);
+    // The state generation advances and issued identities are not used again: a
+    // fresh incident after a reset is a new intervention.
+    const StateGeneration following{state_.generation.value() + 1};
+    const InterventionGeneration next_intervention = state_.next_intervention_generation;
     state_ = GovernorState{};
+    state_.generation = following;
     state_.destination = config_.destination;
     state_.destination_generation = config_.destination_generation;
     state_.policy = config_.policy.id;
     state_.policy_generation = config_.policy.generation;
     state_.epoch = config_.epoch;
     state_.boot = config_.boot;
-    state_.next_intervention_generation = InterventionGeneration{1};
+    state_.next_intervention_generation = next_intervention;
     state_.requires_revalidation = true;
     accepting_ = true;
 }
@@ -267,13 +340,19 @@ Status Governor::shutdown(Timestamp now, std::size_t& retired_count) {
     state_.recovery.reset();
     state_.incident_streak = 0;
     state_.clean_streak = 0;
+    state_.lower_streak = 0;
     state_.generation = StateGeneration{state_.generation.value() + 1};
     return ok_status();
 }
 
 void Governor::set_decision_observer(std::function<void(const Decision&)> observer) {
-    const std::lock_guard<std::mutex> guard(mutex_);
-    observer_ = std::move(observer);
+    auto replacement = std::make_shared<const std::function<void(const Decision&)>>(std::move(observer));
+    {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        observer_.swap(replacement);
+    }
+    // The previous observer is released here, outside the lock: what it captured
+    // may run user code when it is destroyed.
 }
 
 std::size_t Governor::max_history() const {
@@ -326,15 +405,12 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     if (!bundle.structurally_valid()) {
         return refuse(RefusalReason::MalformedBundle, "evidence bundle failed structural validation");
     }
-    if (config_.destination.valid() && bundle.destination != config_.destination) {
+    // Without a configured destination the first accepted window binds one: all
+    // retained state describes a single destination.
+    const DestinationId bound_destination =
+        config_.destination.valid() ? config_.destination : state_.destination;
+    if (bound_destination.valid() && bundle.destination != bound_destination) {
         return refuse(RefusalReason::DestinationMismatch, "evidence is bound to a different destination");
-    }
-    if (state_.destination_generation.valid() && bundle.destination_generation.valid() &&
-        bundle.destination_generation < state_.destination_generation) {
-        return refuse(RefusalReason::StaleEvidence, "destination generation regressed");
-    }
-    if (bundle.policy_stamp.state == EvidenceState::Contradictory) {
-        return refuse(RefusalReason::PolicyGenerationMismatch, "policy evidence is contradictory");
     }
     if (config_.epoch.valid() && (!bundle.epoch.valid() || bundle.epoch != config_.epoch)) {
         return refuse(RefusalReason::EpochMismatch, "evidence epoch does not match the bound authority");
@@ -342,14 +418,57 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     if (config_.boot.valid() && (!bundle.boot.valid() || bundle.boot != config_.boot)) {
         return refuse(RefusalReason::BootMismatch, "evidence boot incarnation does not match this incarnation");
     }
-    if (config_.worker.valid() && bundle.worker.valid() && bundle.worker != config_.worker) {
+    if (config_.worker.valid() && (!bundle.worker.valid() || bundle.worker != config_.worker)) {
         return refuse(RefusalReason::EpochMismatch, "evidence was produced by a different worker");
     }
     if (config_.lease.valid() && (!bundle.lease.valid() || bundle.lease != config_.lease)) {
         return refuse(RefusalReason::LeaseMissing, "evidence lease does not match the bound lease");
     }
+
+    // From here on the window carries the bound authority, so its instant counts:
+    // an intervention whose binding or horizon has lapsed is fenced even when the
+    // window itself is refused below.
+    FenceContext fence{};
+    fence.epoch = config_.epoch;
+    fence.boot = config_.boot;
+    fence.worker = config_.worker;
+    fence.lease = config_.lease;
+    fence.now = now;
+    fence.lease_expiry = config_.lease_expiry;
+    RefusalReason fenced_reason = RefusalReason::None;
+    std::string fenced_detail;
+    const auto fence_lapsed = [&]() {
+        bool fenced = false;
+        for (auto& intervention : state_.interventions) {
+            RefusalReason reason = RefusalReason::None;
+            std::string detail;
+            if (!intervention.live() || !is_fenced(intervention, fence, reason, detail)) continue;
+            const Status moved = transition(intervention, InterventionState::Fenced, now, detail);
+            if (!moved) {
+                intervention.state = InterventionState::Fenced;
+                intervention.updated_at = now;
+            }
+            state_.requires_revalidation = true;
+            if (fenced) continue;
+            fenced = true;
+            fenced_reason = reason;
+            fenced_detail = std::move(detail);
+            decision.intervention = intervention.id;
+            decision.intervention_state = intervention.state;
+        }
+        return fenced;
+    };
+
     if (config_.lease_expiry.valid() && now.valid() && now > config_.lease_expiry) {
+        static_cast<void>(fence_lapsed());
         return refuse(RefusalReason::LeaseExpired, "authority lease expired before this evaluation");
+    }
+    if (state_.destination_generation.valid() && bundle.destination_generation.valid() &&
+        bundle.destination_generation < state_.destination_generation) {
+        return refuse(RefusalReason::StaleEvidence, "destination generation regressed");
+    }
+    if (bundle.policy_stamp.state == EvidenceState::Contradictory) {
+        return refuse(RefusalReason::PolicyGenerationMismatch, "policy evidence is contradictory");
     }
 
     // Evidence ordering is only meaningful inside one source incarnation: a
@@ -362,6 +481,8 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     const AuthorityCheck check = check_authority(bundle, config_.policy, reference_sequences);
     decision.authority.classes = check.classes;
     decision.authority.policy_enabled = config_.policy.enabled;
+    decision.authority.policy_generation_bound = bundle.policy_stamp.state == EvidenceState::Present ||
+                                                 bundle.policy_stamp.state == EvidenceState::Unknown;
     decision.authority.event_bound = bundle.event.valid() && bundle.event_generation.valid();
     decision.authority.destination_bound = bundle.destination.valid() && bundle.destination_generation.valid();
     decision.authority.window_bound = bundle.window.valid() && bundle.window_generation.valid();
@@ -372,6 +493,7 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
                                           bundle.provenance_stamp.provenance.valid();
     decision.authority.recovery_policy_present = config_.policy.recovery.enabled;
     if (check.reason != RefusalReason::None) {
+        static_cast<void>(fence_lapsed());
         return refuse(check.reason, check.detail);
     }
 
@@ -397,6 +519,10 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
             state_.last_sequence[index] = stamp->sequence;
         }
     }
+    if (!state_.destination.valid()) state_.destination = bundle.destination;
+    if (bundle.destination_generation > state_.destination_generation) {
+        state_.destination_generation = bundle.destination_generation;
+    }
 
     const auto collisions = detect_collisions(bundle);
 
@@ -405,6 +531,7 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     context.prior_kind = state_.history.empty() ? IncidentKind::Unknown : state_.history.back().kind;
     context.incident_streak = state_.incident_streak;
     context.clean_streak = state_.clean_streak;
+    context.lower_streak = state_.lower_streak;
 
     Classification classification = classify(bundle, config_.policy, collisions, context);
     // With a live intervention in place, a return to ordinary traffic is a
@@ -427,6 +554,7 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     decision.authority.identity_collision_present = classification.metrics.collided_senders > 0;
 
     // Streak accounting drives hysteresis and recovery dwell.
+    state_.lower_streak = classification.lower_streak;
     if (is_incident_kind(classification.instantaneous_kind)) {
         state_.incident_streak = std::min<std::uint32_t>(
             state_.incident_streak + 1, config_.policy.hysteresis.max_incident_windows);
@@ -442,30 +570,18 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
             state_.recovery.clean_windows = state_.clean_streak;
             state_.recovery.drops_during_recovery =
                 saturating_add(state_.recovery.drops_during_recovery, classification.metrics.drop_events);
-            state_.recovery.capacity_revalidated = bundle.capacity_stamp.state == EvidenceState::Present;
+            // The checked state, not the declared one: stale capacity evidence
+            // revalidates nothing.
+            state_.recovery.capacity_revalidated =
+                check.classes[static_cast<std::size_t>(EvidenceClass::Capacity)] == EvidenceState::Present;
         }
     }
 
-    FenceContext fence{};
-    fence.epoch = config_.epoch;
-    fence.boot = config_.boot;
-    fence.worker = config_.worker;
-    fence.lease = config_.lease;
-    fence.now = now;
-    fence.lease_expiry = config_.lease_expiry;
-
     if (live != nullptr) {
-        RefusalReason fenced_reason = RefusalReason::None;
-        std::string fenced_detail;
-        if (is_fenced(*live, fence, fenced_reason, fenced_detail)) {
-            const Status moved = transition(*live, InterventionState::Fenced, live->updated_at, fenced_detail);
-            if (!moved) {
-                live->state = InterventionState::Fenced;
-                live->updated_at = now;
-            }
+        // Expiry is a revalidation boundary, never a silent relaxation: a lapsed
+        // horizon fences like a lapsed binding.
+        if (fence_lapsed()) {
             decision.outcome = DecisionOutcome::InterventionFenced;
-            decision.intervention = live->id;
-            decision.intervention_state = live->state;
             decision.refusal = fenced_reason;
             decision.refusal_detail = std::move(fenced_detail);
             decision.authority.intervention_authorized = false;
@@ -475,18 +591,30 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
             decision.state_generation = state_.generation;
             state_.last_evaluation = now;
             state_.evaluation_count += 1;
-            state_.requires_revalidation = true;
             decision.explanation = build_explanation(decision, config_.max_contributions_in_decision);
+            name_affected_queue(decision.explanation, bundle);
             return decision;
         }
-        // Expiry is a revalidation boundary, never a silent relaxation.
-        if (live->expires_at.valid() && now.valid() && now > live->expires_at &&
-            live->state != InterventionState::Revalidating) {
-            const Status moved = transition(*live, InterventionState::Revalidating, now,
-                                            "intervention reached its expiry boundary");
-            if (!moved) live->state = InterventionState::Revalidating;
-        }
     }
+
+    // The window authorizes nothing; a live intervention stays exactly as it is.
+    const auto hold_back = [&](RefusalReason reason, std::string detail) {
+        decision.outcome = DecisionOutcome::NoAction;
+        decision.refusal = reason;
+        decision.refusal_detail = std::move(detail);
+        decision.authority.intervention_authorized = false;
+        decision.authority.refusal = reason;
+        decision.authority.refusal_detail = decision.refusal_detail;
+        decision.intent = MitigationIntent{};
+        if (live != nullptr) {
+            decision.intervention = live->id;
+            decision.intervention_state = live->state;
+            decision.intent.intervention = live->id;
+            decision.intent.generation = live->generation;
+        }
+    };
+    static constexpr const char* kNoProvableSender =
+        "no sender named by the intervention is provably penalizable in this window; it is not renewed";
 
     // Hysteresis holds a live intervention at its current magnitude. Recomputing
     // the intent from a window the classifier does not yet trust is exactly the
@@ -496,27 +624,47 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
         is_incident_kind(classification.kind) &&
         (live->state == InterventionState::Active || live->state == InterventionState::Relaxing)) {
         hysteresis_hold = true;
-        live->expires_at = Timestamp{now.nanos() + live->intent.duration.nanos()};
-        live->intent.expires_at = live->expires_at;
-        live->updated_at = now;
-        live->continue_steps += 1;
-        decision.outcome = DecisionOutcome::InterventionContinued;
-        decision.intervention = live->id;
-        decision.intervention_state = live->state;
-        decision.intent = live->intent;
-        decision.authority.intervention_authorized = true;
-        decision.authority.refusal = RefusalReason::None;
-        decision.authority.refusal_detail.clear();
-        decision.authority.classes = check.classes;
-        decision.authority.recovery_policy_present = config_.policy.recovery.enabled;
-        decision.explanation.notes.emplace_back(
-            "de-escalation held by hysteresis: intervention magnitude is unchanged");
+        MitigationIntent held = live->intent;
+        if (keep_penalizable_senders(held, classification, config_.policy)) {
+            held.continues_prior = true;
+            held.relaxes_prior = false;
+            held.expires_at = expiry_after(now, held.duration);
+            live->intent = std::move(held);
+            live->expires_at = live->intent.expires_at;
+            live->updated_at = now;
+            live->continue_steps += 1;
+            decision.outcome = DecisionOutcome::InterventionContinued;
+            decision.intervention = live->id;
+            decision.intervention_state = live->state;
+            decision.intent = live->intent;
+            decision.authority.intervention_authorized = true;
+            decision.authority.refusal = RefusalReason::None;
+            decision.authority.refusal_detail.clear();
+            decision.authority.classes = check.classes;
+            decision.authority.recovery_policy_present = config_.policy.recovery.enabled;
+            decision.authority.clamped = live->intent.clamped;
+            decision.explanation.notes.emplace_back(
+                "de-escalation held by hysteresis: intervention magnitude is unchanged");
+        } else {
+            hold_back(RefusalReason::NoMitigablePopulation, kNoProvableSender);
+        }
+    } else if (is_incident_kind(classification.kind) && !is_incident_kind(classification.instantaneous_kind)) {
+        // Hysteresis only holds what is already in force. The window itself shows
+        // no incident, so it neither issues an intervention nor revalidates one.
+        hysteresis_hold = true;
+        hold_back(RefusalReason::NoIncident,
+                  "the incident classification is only held by hysteresis: this window shows no incident");
     }
 
     RecoveryVerdict recovery_verdict{};
     if (classification.kind == IncidentKind::Recovery && live != nullptr) {
-        recovery_verdict = evaluate_recovery(config_.policy.recovery, state_.recovery,
-                                             classification.metrics, config_.policy.recovery.enabled);
+        FanInMetrics band = classification.metrics;
+        // Demand that no longer arrives synchronized is ordinary many-to-one
+        // traffic at any rate; the offered-rate band applies to a population that
+        // is still synchronized.
+        if (!classification.synchronization.synchronized) band.oversubscription_bp = BasisPoints{0};
+        recovery_verdict = evaluate_recovery(config_.policy.recovery, state_.recovery, band,
+                                             config_.policy.recovery.enabled, now);
     }
 
     SynthesisRequest request{};
@@ -539,7 +687,11 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     }
 
     if (!hysteresis_hold) {
-        const SynthesisResult synthesis = synthesize(request);
+        SynthesisResult synthesis = synthesize(request);
+        if (synthesis.authority.intervention_authorized) {
+            synthesis.authority.refusal = RefusalReason::None;
+            synthesis.authority.refusal_detail.clear();
+        }
         decision.authority = synthesis.authority;
         decision.intent = synthesis.intent;
         decision.authority.classes = check.classes;
@@ -553,7 +705,11 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
                                           classification.kind == IncidentKind::ActiveIncast;
 
         if (wants_bounded_action && synthesis.authority.intervention_authorized && synthesis.intent.active()) {
-            if (live == nullptr) {
+            if (live == nullptr && state_.next_intervention_generation.value() ==
+                                       std::numeric_limits<std::uint64_t>::max()) {
+                // The identity after the last one would be the absent identity.
+                hold_back(RefusalReason::BoundsExceeded, "intervention identities are exhausted");
+            } else if (live == nullptr) {
                 Intervention created{};
                 created.id = synthesis.intent.intervention;
                 created.generation = synthesis.intent.generation;
@@ -591,6 +747,8 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
                     static_cast<void>(transition(*live, InterventionState::Active, now, "revalidated"));
                     live->state = InterventionState::Active;
                     live->generation = InterventionGeneration{live->generation.value() + 1};
+                    live->policy = config_.policy.id;
+                    live->policy_generation = config_.policy.generation;
                 } else if (relaxing) {
                     static_cast<void>(transition(*live, InterventionState::Active, now, "re-escalated"));
                     live->state = InterventionState::Active;
@@ -607,7 +765,21 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
                 decision.intent = live->intent;
             }
         } else if (classification.kind == IncidentKind::Recovery && live != nullptr) {
-            if (synthesis.authority.intervention_authorized) {
+            if (config_.policy.recovery.enabled && !recovery_verdict.relax) {
+                hold_back(recovery_verdict.reason, recovery_verdict.detail);
+            } else if (synthesis.authority.intervention_authorized &&
+                       live->state == InterventionState::Revalidating) {
+                // Only an incident revalidates: an intervention that is waiting for
+                // revalidation is ended here, not relaxed as if it were in force.
+                static_cast<void>(transition(*live, InterventionState::Retired, now,
+                                             "revalidation found no incident"));
+                hold_back(RefusalReason::NoIncident, "revalidation found no incident");
+                decision.outcome = DecisionOutcome::InterventionRetired;
+            } else if (synthesis.authority.intervention_authorized && synthesis.intent.active() &&
+                       !keep_penalizable_senders(synthesis.intent, classification, config_.policy)) {
+                hold_back(RefusalReason::NoMitigablePopulation, kNoProvableSender);
+            } else if (synthesis.authority.intervention_authorized) {
+                decision.intent = synthesis.intent;
                 if (!synthesis.intent.active()) {
                     static_cast<void>(transition(*live, InterventionState::Relaxing, now, "recovery retired"));
                     live->state = InterventionState::Relaxing;
@@ -643,15 +815,10 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
             if (live != nullptr) {
                 decision.intervention = live->id;
                 decision.intervention_state = live->state;
-                if (!is_incident_kind(classification.kind) && classification.authoritative &&
-                    live->state == InterventionState::Revalidating) {
-                    static_cast<void>(transition(*live, InterventionState::Retired, now,
-                                                 "revalidation found no incident"));
-                    live->state = InterventionState::Retired;
-                    live->updated_at = now;
-                    decision.outcome = DecisionOutcome::InterventionRetired;
-                    decision.intervention_state = live->state;
-                }
+            } else {
+                // Nothing was issued, so the prepared identity names nothing.
+                decision.intent.intervention = InterventionId{};
+                decision.intent.generation = InterventionGeneration{};
             }
         }
     }  // !hysteresis_hold
@@ -670,10 +837,6 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     state_.history.push_back(record);
     trim_history(state_, config_.max_history);
 
-    if (bundle.destination_generation.valid() &&
-        bundle.destination_generation > state_.destination_generation) {
-        state_.destination_generation = bundle.destination_generation;
-    }
     state_.last_evaluation = now;
     state_.evaluation_count += 1;
     state_.generation = StateGeneration{state_.generation.value() + 1};
@@ -693,6 +856,7 @@ Decision Governor::evaluate_locked(const EvidenceBundle& bundle) {
     }
     decision.explanation = build_explanation(decision, classification.contributions,
                                              config_.max_contributions_in_decision);
+    name_affected_queue(decision.explanation, bundle);
     return decision;
 }
 

@@ -77,6 +77,9 @@ by tests:
   Durability is the caller's responsibility and happens outside the engine.
 * **No worker joining under the lock.** The engine owns no threads.
 
+`DurableStore` holds one non-recursive mutex, so that saves made at the same time are written one
+after the other. It is taken once in each public method and never while another lock is held.
+
 `Coordinator` holds two mutexes:
 
 * `mutex_` — the epoch, the lease table and statistics.
@@ -191,6 +194,6 @@ binding), while a replay inside one incarnation is refused as `ReorderedEvidence
 Everything externally influenced is bounded before allocation or acceptance:
 `kMaxSendersPerWindow` (8192), `kMaxQueueObservations` (512), `kMaxPenalizedSenders` (1024),
 `kMaxWindowHistory` (256), `kMaxInterventions` (512), `kMaxExplanationNotes` (128),
-`kMaxExplanationBytes` (64 KiB), `kMaxFrameBytes` (1 MiB), `kMaxJournalRecordBytes` (256 KiB),
+`kMaxExplanationBytes` (64 KiB), `kMaxFrameBytes` (1 MiB), `kMaxLeases` (4096), `kMaxJournalRecordBytes` (256 KiB),
 `kMaxJournalRecordsBeforeSnapshot` (4096), `kMaxStateBytes` (4 MiB default),
 `kMaxScenarioEvents` (1 048 576), `kMaxIdentifierChars` (96).

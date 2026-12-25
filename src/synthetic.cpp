@@ -5,6 +5,7 @@
 #include "incast/synthetic.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace incast::synthetic {
 namespace {
@@ -29,6 +30,32 @@ namespace {
     return stamp;
 }
 
+// base + delta, held at the ends of the clock instead of running over them.
+[[nodiscard]] Timestamp shifted(Timestamp base, std::int64_t delta) noexcept {
+    const auto sum = checked_add(base.nanos(), delta);
+    if (sum) return Timestamp{*sum};
+    return Timestamp{delta < 0 ? std::numeric_limits<std::int64_t>::min()
+                               : std::numeric_limits<std::int64_t>::max()};
+}
+
+// value * numerator / denominator without the product leaving 64 bits; numerator and denominator
+// stay below 2^32. Rounds down, or up when asked to.
+[[nodiscard]] std::uint64_t scaled(std::uint64_t value, std::uint64_t numerator, std::uint64_t denominator,
+                                   bool round_up) noexcept {
+    const std::uint64_t whole = saturating_mul(value / denominator, numerator);
+    const std::uint64_t rest = (value % denominator) * numerator + (round_up ? denominator - 1 : 0);
+    return saturating_add(whole, rest / denominator);
+}
+
+// The bytes a rate completes within a window.
+[[nodiscard]] Bytes completed_in(Rate rate, Duration window) noexcept {
+    if (!window.positive()) return Bytes{0};
+    constexpr std::uint64_t kSecond = 1'000'000'000ULL;
+    const auto nanos = static_cast<std::uint64_t>(window.nanos());
+    const std::uint64_t seconds = saturating_mul(rate.bytes_per_second(), nanos / kSecond);
+    return Bytes{saturating_add(seconds, scaled(rate.bytes_per_second(), nanos % kSecond, kSecond, false))};
+}
+
 }  // namespace
 
 EvidenceBundle build(const FanInSpec& spec) {
@@ -39,7 +66,9 @@ EvidenceBundle build(const FanInSpec& spec) {
     bundle.destination_generation = spec.destination_generation;
     bundle.window = spec.window;
     bundle.window_generation = spec.window_generation;
-    const auto computed_window_start = checked_add(spec.now.nanos(), -spec.window_width.nanos());
+    // The smallest width has no negative counterpart.
+    const std::int64_t width = std::max(spec.window_width.nanos(), -std::numeric_limits<std::int64_t>::max());
+    const auto computed_window_start = checked_add(spec.now.nanos(), -width);
     const auto computed_lease_expiry = checked_add(spec.now.nanos(), spec.lease_horizon.nanos());
     bundle.window_start = Timestamp{computed_window_start.value_or(spec.now.nanos())};
     bundle.window_end = spec.now;
@@ -51,9 +80,9 @@ EvidenceBundle build(const FanInSpec& spec) {
     bundle.lease_expiry = Timestamp{computed_lease_expiry.value_or(spec.now.nanos())};
 
     const Timestamp observed = spec.evidence_from_future
-                                   ? Timestamp{spec.now.nanos() + spec.window_width.nanos()}
-                                   : Timestamp{spec.now.nanos() - spec.window_width.nanos() / 2};
-    const Timestamp horizon = Timestamp{spec.now.nanos() + spec.window_width.nanos()};
+                                   ? shifted(spec.now, std::max<std::int64_t>(width, 1))
+                                   : shifted(spec.now, -(width / 2));
+    const Timestamp horizon = shifted(spec.now, width);
 
     std::uint64_t sequence = spec.sequence;
     const auto next_sequence = [&sequence, &spec]() {
@@ -86,7 +115,8 @@ EvidenceBundle build(const FanInSpec& spec) {
     queue.queue = spec.queue;
     queue.resource = spec.resource;
     queue.capacity = spec.queue_capacity;
-    queue.occupancy = Bytes{saturating_mul(spec.queue_capacity.count(), spec.queue_pressure_bp) / 10000ULL};
+    // Rounded up: the pressure derived from it is rounded down and comes out as requested.
+    queue.occupancy = Bytes{scaled(spec.queue_capacity.count(), spec.queue_pressure_bp, 10'000, true)};
     queue.high_watermark = queue.occupancy;
     queue.drop_events = spec.drops;
     queue.ecn_marks = spec.ecn_marks;
@@ -95,10 +125,10 @@ EvidenceBundle build(const FanInSpec& spec) {
     if (!spec.omit_queue) bundle.queues.push_back(queue);
 
     const std::uint32_t total = spec.senders;
+    bundle.fan_in_stamp.truncated = spec.mark_population_saturated;
     if (total == 0) return bundle;
 
     DeterministicRng rng(spec.seed);
-    const std::int64_t window_start = bundle.window_start.nanos();
     const std::int64_t spread = spec.arrival_spread.nanos();
     const std::int64_t divisor = total > 1 ? static_cast<std::int64_t>(total - 1) : 1;
 
@@ -119,15 +149,19 @@ EvidenceBundle build(const FanInSpec& spec) {
         sender.protected_obligation = is_protected && spec.protected_senders > 0;
         sender.service = sender.protected_obligation ? spec.protected_class : spec.sender_class;
         sender.offered_rate = spec.per_sender_rate;
-        sender.transferred = Bytes{saturating_mul(spec.per_sender_rate.bytes_per_second(), 1) / 1000};
+        sender.transferred = completed_in(spec.per_sender_rate, spec.window_width);
         sender.outstanding = spec.outstanding_per_sender;
         sender.attempts = 1;
 
-        std::int64_t offset = (spread * static_cast<std::int64_t>(index)) / divisor;
+        // spread * index / divisor, with the product kept inside 64 bits.
+        const auto position = static_cast<std::int64_t>(index);
+        std::int64_t offset = (spread / divisor) * position + (spread % divisor) * position / divisor;
         if (!spec.arrivals_ascending) offset = spread - offset;
-        const std::int64_t jitter =
+        // The first and the last arrival mark the spread, so they are not moved.
+        const bool marks_spread = index == 0 || index + 1 == total;
+        const std::int64_t drawn =
             divisor > 1 ? static_cast<std::int64_t>(rng.bounded(static_cast<std::uint64_t>(std::max<std::int64_t>(1, spread / divisor)))) : 0;
-        sender.first_arrival = Timestamp{window_start + offset + jitter};
+        sender.first_arrival = shifted(shifted(bundle.window_start, offset), marks_spread ? 0 : drawn);
         sender.last_arrival = sender.first_arrival;
         bundle.senders.push_back(sender);
     }
@@ -144,7 +178,7 @@ EvidenceBundle build(const FanInSpec& spec) {
         sender.protected_obligation = false;
         sender.offered_rate = spec.per_sender_rate;
         sender.outstanding = spec.outstanding_per_sender;
-        sender.first_arrival = Timestamp{window_start};
+        sender.first_arrival = bundle.window_start;
         sender.last_arrival = sender.first_arrival;
         bundle.senders.push_back(sender);
     }

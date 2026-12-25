@@ -52,10 +52,12 @@ inline void report_failure(const char* file, int line, const std::string& text) 
 
 inline int run_all(int argc, char** argv) {
     std::string filter;
+    std::string single;  // the full name "suite.name" of one case
     for (int index = 1; index < argc; ++index) {
         const std::string token = argv[index];
         const std::string prefix = "--filter=";
         if (token.rfind(prefix, 0) == 0) filter = token.substr(prefix.size());
+        if (token == "--case" && index + 1 < argc) single = argv[++index];
     }
 
     int ran = 0;
@@ -65,6 +67,7 @@ inline int run_all(int argc, char** argv) {
             test.suite.find(filter) == std::string::npos) {
             continue;
         }
+        if (!single.empty() && test.suite + "." + test.name != single) continue;
         ran += 1;
         const long before = failure_count();
         std::printf("[ RUN  ] %s.%s\n", test.suite.c_str(), test.name.c_str());
@@ -88,7 +91,7 @@ inline int run_all(int argc, char** argv) {
     }
     std::printf("\n%d test cases, %ld checks, %ld failures\n", ran, check_count(), failure_count());
     std::fflush(stdout);
-    return failed_cases == 0 ? 0 : 1;
+    return failed_cases == 0 && ran != 0 ? 0 : 1;
 }
 
 }  // namespace igtest

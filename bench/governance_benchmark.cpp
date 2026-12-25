@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "../tools/command_line.hpp"
 #include "incast/governor.hpp"
 #include "incast/synthetic.hpp"
 
@@ -26,6 +27,7 @@ struct Sweep {
     std::vector<std::uint64_t> service_rates{10'000'000'000ULL, 40'000'000'000ULL, 100'000'000'000ULL,
                                              400'000'000'000ULL};
     std::uint64_t events = 500;
+    std::uint64_t repeats = 1;
 };
 
 struct Row {
@@ -42,13 +44,15 @@ struct Row {
     std::uint64_t penalized_total = 0;
 };
 
-Row run_combination(const Sweep& sweep, std::uint32_t senders, std::int64_t window_width,
-                    std::uint64_t service_rate) {
-    Row row{};
-    row.senders = senders;
-    row.window_width = window_width;
-    row.service_rate = service_rate;
-    row.events = sweep.events;
+// A quotient that is 0 when nothing was measured.
+double per(double amount, double count) { return count > 0.0 ? amount / count : 0.0; }
+
+// Adds one run of the combination, with a governor of its own, to the row.
+void run_combination(const Sweep& sweep, Row& row) {
+    const std::uint32_t senders = row.senders;
+    const std::int64_t window_width = row.window_width;
+    const std::uint64_t service_rate = row.service_rate;
+    row.events += sweep.events;
 
     // One governor per destination, exactly as a worker would hold it.
     synthetic::FanInSpec template_spec{};
@@ -72,7 +76,9 @@ Row run_combination(const Sweep& sweep, std::uint32_t senders, std::int64_t wind
     config.lease = template_spec.lease;
     config.epoch = template_spec.epoch;
     config.boot = template_spec.boot;
-    config.lease_expiry = Timestamp{template_spec.now.nanos() + 1'000'000'000'000};
+    // The clock moves by one window per event and the lease covers every one of them.
+    config.lease_expiry = Timestamp{template_spec.now.nanos() +
+                                    static_cast<std::int64_t>(sweep.events + 1) * window_width};
     Governor governor(config);
 
     const auto started = std::chrono::steady_clock::now();
@@ -100,50 +106,58 @@ Row run_combination(const Sweep& sweep, std::uint32_t senders, std::int64_t wind
         row.penalized_total += decision.intent.penalized_senders.size();
     }
     const auto finished = std::chrono::steady_clock::now();
-    row.seconds = std::chrono::duration<double>(finished - started).count();
-    return row;
+    row.seconds += std::chrono::duration<double>(finished - started).count();
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    const tools::Arguments arguments = tools::parse_arguments(argc, argv);
+    const std::vector<tools::Option> options{
+        tools::number("--events", 1, kMaxScenarioEvents), tools::number("--senders", 1, kMaxSendersPerWindow),
+        tools::number("--repeats", 1, 10'000), tools::flag("--help")};
+    std::vector<std::string> words;
+    const std::string problem = tools::check_arguments(arguments, options, 0, words);
+    if (!problem.empty()) {
+        std::fprintf(stderr, "incast-governor-bench: %s\n", problem.c_str());
+        return 1;
+    }
+    if (arguments.has("--help")) {
+        std::puts("incast-governor-bench [--events N] [--senders N] [--repeats N]");
+        return tools::output_written() ? 0 : 1;
+    }
     Sweep sweep{};
-    for (int index = 1; index < argc; ++index) {
-        const std::string token = argv[index];
-        if (token == "--events" && index + 1 < argc) {
-            const auto value = parse_u64(argv[++index]);
-            if (value && *value > 0 && *value <= kMaxScenarioEvents) sweep.events = *value;
-        } else if (token == "--senders" && index + 1 < argc) {
-            const auto value = parse_u64(argv[++index]);
-            if (value && *value > 0 && *value <= kMaxSendersPerWindow) {
-                sweep.sender_counts.assign(1, static_cast<std::uint32_t>(*value));
-            }
-        } else if (token == "--repeats" && index + 1 < argc) {
-            static_cast<void>(parse_u64(argv[++index]));
-        } else if (token == "--help") {
-            std::puts("incast-governor-bench [--events N] [--senders N] [--repeats N]");
-            return 0;
-        }
+    sweep.events = arguments.u64("--events", sweep.events);
+    sweep.repeats = arguments.u64("--repeats", sweep.repeats);
+    if (arguments.has("--senders")) {
+        sweep.sender_counts.assign(1, static_cast<std::uint32_t>(arguments.u64("--senders", 1)));
     }
 
     std::printf("Incast Governor synthetic governance benchmark\n");
     std::printf("PROVENANCE: SYNTHETIC. Fabricated evidence; no physical network was measured.\n");
-    std::printf("Completed decisions per combination: %llu\n\n",
-                static_cast<unsigned long long>(sweep.events));
+    std::printf("Decisions per combination: %llu\n\n",
+                static_cast<unsigned long long>(sweep.events * sweep.repeats));
     std::printf("%-8s %-12s %-14s %-10s %-12s %-10s %-8s %-8s %-8s %-8s\n", "senders", "window_ns",
                 "service_bps", "events", "decisions/s", "us/event", "active", "risk", "ordinary", "refused");
 
     double total_seconds = 0.0;
-    std::uint64_t total_events = 0;
+    std::uint64_t total_completed = 0;
+    std::uint64_t total_refused = 0;
     std::uint64_t total_interventions = 0;
     std::uint64_t total_penalized = 0;
 
     for (const auto senders : sweep.sender_counts) {
         for (const auto width : sweep.window_widths) {
             for (const auto service : sweep.service_rates) {
-                const Row row = run_combination(sweep, senders, width, service);
-                const double per_event_us = row.seconds * 1.0e6 / static_cast<double>(row.events);
-                const double rate = static_cast<double>(row.events) / row.seconds;
+                Row row{};
+                row.senders = senders;
+                row.window_width = width;
+                row.service_rate = service;
+                for (std::uint64_t repeat = 0; repeat < sweep.repeats; ++repeat) run_combination(sweep, row);
+                // A refused decision is not a completed one.
+                const std::uint64_t completed = row.events - row.refused;
+                const double per_event_us = per(row.seconds * 1.0e6, static_cast<double>(row.events));
+                const double rate = per(static_cast<double>(completed), row.seconds);
                 std::printf("%-8u %-12lld %-14llu %-10llu %-12.0f %-10.3f %-8llu %-8llu %-8llu %-8llu\n",
                             senders, static_cast<long long>(width),
                             static_cast<unsigned long long>(service),
@@ -153,20 +167,31 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(row.ordinary),
                             static_cast<unsigned long long>(row.refused));
                 total_seconds += row.seconds;
-                total_events += row.events;
+                total_completed += completed;
+                total_refused += row.refused;
                 total_interventions += row.interventions;
                 total_penalized += row.penalized_total;
             }
         }
     }
 
-    const double aggregate = static_cast<double>(total_events) / total_seconds;
+    const double decisions = static_cast<double>(total_completed);
+    const double aggregate = per(decisions, total_seconds);
     std::printf("\naggregate: %llu completed decisions in %.3f s = %.0f decisions/s\n",
-                static_cast<unsigned long long>(total_events), total_seconds, aggregate);
+                static_cast<unsigned long long>(total_completed), total_seconds, aggregate);
     std::printf("interventions issued or continued: %llu (%.1f%% of decisions)\n",
                 static_cast<unsigned long long>(total_interventions),
-                100.0 * static_cast<double>(total_interventions) / static_cast<double>(total_events));
+                per(100.0 * static_cast<double>(total_interventions), decisions));
     std::printf("mean penalized senders per decision: %.2f\n",
-                static_cast<double>(total_penalized) / static_cast<double>(total_events));
+                per(static_cast<double>(total_penalized), decisions));
+    if (!tools::output_written()) {
+        std::fprintf(stderr, "incast-governor-bench: the output could not be written\n");
+        return 1;
+    }
+    if (total_refused > 0) {
+        std::fprintf(stderr, "incast-governor-bench: %llu decisions were refused\n",
+                     static_cast<unsigned long long>(total_refused));
+        return 1;
+    }
     return 0;
 }

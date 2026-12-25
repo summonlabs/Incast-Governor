@@ -42,6 +42,7 @@ inline constexpr std::size_t kMaxExplanationBytes = 64 * 1024;
 inline constexpr std::size_t kMaxFrameBytes = 1u << 20;
 inline constexpr std::size_t kMaxJournalRecordBytes = 1u << 18;
 inline constexpr std::size_t kMaxJournalRecordsBeforeSnapshot = 4096;
+inline constexpr std::size_t kMaxStateBytes = 4u << 20;  // default of DurableConfig::max_state_bytes
 inline constexpr std::size_t kMaxScenarioEvents = 1u << 20;
 inline constexpr std::size_t kMaxIdentifierChars = 96;
 
@@ -217,7 +218,10 @@ template <class T>
 template <class To, class From>
 [[nodiscard]] inline std::optional<To> narrow(From value) noexcept {
     static_assert(std::is_integral_v<To> && std::is_integral_v<From>, "narrow requires integral types");
-    if constexpr (std::is_signed_v<From> == std::is_signed_v<To>) {
+    if constexpr (std::is_signed_v<From> == std::is_signed_v<To> && sizeof(To) >= sizeof(From)) {
+        // Every value fits. The limits of the wider type do not fit into the
+        // narrower one, so there is nothing to compare with.
+    } else if constexpr (std::is_signed_v<From> == std::is_signed_v<To>) {
         if (value < static_cast<From>(std::numeric_limits<To>::min()) ||
             value > static_cast<From>(std::numeric_limits<To>::max())) {
             return std::nullopt;

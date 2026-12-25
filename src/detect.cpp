@@ -5,7 +5,9 @@
 #include "incast/detect.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -51,7 +53,149 @@ namespace {
     return -1;
 }
 
+[[nodiscard]] Bytes effective_capacity(const QueueObservation& queue, const EvidenceBundle& bundle) noexcept {
+    return queue.capacity.count() != 0 ? queue.capacity : bundle.capacity.queue_capacity;
+}
+
+// An arrival speaks about this window only when it lies inside the window and
+// not after the evaluation instant.
+[[nodiscard]] bool arrived_in_window(const SenderObservation& sender, const EvidenceBundle& bundle) noexcept {
+    const Timestamp arrival = sender.first_arrival;
+    if (!arrival.valid()) return false;
+    if (bundle.window_start.valid() && arrival < bundle.window_start) return false;
+    if (bundle.window_end.valid() && arrival > bundle.window_end) return false;
+    return !bundle.now.valid() || arrival <= bundle.now;
+}
+
+[[nodiscard]] bool same_attributes(const SenderObservation& a, const SenderObservation& b) noexcept {
+    return a.service == b.service && a.protected_obligation == b.protected_obligation &&
+           a.offered_rate == b.offered_rate && a.transferred == b.transferred &&
+           a.outstanding == b.outstanding && a.first_arrival == b.first_arrival &&
+           a.last_arrival == b.last_arrival && a.attempts == b.attempts;
+}
+
+// True when the first of two rows for one identity claims more than the second.
+[[nodiscard]] bool claims_more(const SenderObservation& a, const SenderObservation& b, const GovernorPolicy& policy) {
+    const bool a_protected = is_protected_sender(a, policy);
+    const bool b_protected = is_protected_sender(b, policy);
+    if (a_protected != b_protected) return a_protected;
+    if (a.offered_rate != b.offered_rate) return a.offered_rate > b.offered_rate;
+    if (a.outstanding != b.outstanding) return a.outstanding > b.outstanding;
+    if (a.first_arrival != b.first_arrival) return a.first_arrival < b.first_arrival;
+    if (a.service != b.service) return stronger_than(a.service, b.service);
+    return a.protected_obligation && !b.protected_obligation;
+}
+
+// True when the usable rows are sorted by identity, each one behind the last: such
+// a bundle repeats nobody, which spares the table that would find out.
+[[nodiscard]] bool strictly_ordered(const EvidenceBundle& bundle) {
+    const auto key = [](const SenderIdentity& identity) {
+        return std::tuple(identity.sender.value(), identity.incarnation.value(), identity.flow.value());
+    };
+    const std::size_t count = std::min(bundle.senders.size(), kMaxSendersPerWindow);
+    const SenderIdentity* last = nullptr;
+    for (std::size_t index = 0; index < count; ++index) {
+        const SenderIdentity& identity = bundle.senders[index].identity;
+        if (!identity.valid()) continue;
+        if (last != nullptr && !(key(*last) < key(identity))) return false;
+        last = &identity;
+    }
+    return true;
+}
+
+// The rows that count: one for each (sender, incarnation, flow). A repeated
+// identity counts once, by the row that claims the most, so neither repetition
+// nor the order of the rows changes a result.
+[[nodiscard]] std::vector<const SenderObservation*> distinct_rows(const EvidenceBundle& bundle,
+                                                                  const GovernorPolicy& policy) {
+    const std::size_t count = std::min(bundle.senders.size(), kMaxSendersPerWindow);
+    std::vector<const SenderObservation*> rows;
+    rows.reserve(count);
+    const bool ordered = strictly_ordered(bundle);
+    std::unordered_map<SenderIdentity, std::size_t, SenderIdentityHash> positions;
+    if (!ordered) positions.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const SenderObservation& sender = bundle.senders[index];
+        if (!sender.identity.valid()) continue;
+        if (ordered) {
+            rows.push_back(&sender);
+            continue;
+        }
+        const auto [position, inserted] = positions.emplace(sender.identity, rows.size());
+        if (inserted) {
+            rows.push_back(&sender);
+        } else if (claims_more(sender, *rows[position->second], policy)) {
+            rows[position->second] = &sender;
+        }
+    }
+    return rows;
+}
+
+// Why a class that is stamped Present still lacks its content. Returns the
+// state it has instead, or Present when the content is there.
+[[nodiscard]] EvidenceState content_state(const EvidenceBundle& bundle, EvidenceClass klass, std::string& detail) {
+    switch (klass) {
+        case EvidenceClass::FanIn: {
+            if (bundle.senders.empty()) return EvidenceState::Present;
+            for (const auto& sender : bundle.senders) {
+                if (sender.identity.valid()) return EvidenceState::Present;
+            }
+            detail.assign("no sender carries an identity with an incarnation");
+            return EvidenceState::Unknown;
+        }
+        case EvidenceClass::ArrivalTiming: {
+            if (bundle.senders.empty()) return EvidenceState::Present;
+            bool any_arrival = false;
+            for (const auto& sender : bundle.senders) {
+                if (arrived_in_window(sender, bundle)) return EvidenceState::Present;
+                any_arrival = any_arrival || sender.first_arrival.valid();
+            }
+            detail.assign(any_arrival ? "no arrival lies inside the evidence window"
+                                      : "no sender carries an arrival instant");
+            return any_arrival ? EvidenceState::OutOfWindow : EvidenceState::Unknown;
+        }
+        case EvidenceClass::Destination:
+        case EvidenceClass::Capacity:
+            if (bundle.capacity.destination.valid() && bundle.capacity.destination != bundle.destination) {
+                detail.assign("capacity evidence describes a different destination");
+                return EvidenceState::Contradictory;
+            }
+            if (klass == EvidenceClass::Capacity && !bundle.capacity.service_rate.positive()) {
+                detail.assign("destination capacity reports no positive service rate");
+                return EvidenceState::Contradictory;
+            }
+            return EvidenceState::Present;
+        case EvidenceClass::Queue:
+            for (const auto& queue : bundle.queues) {
+                if (effective_capacity(queue, bundle).count() != 0) return EvidenceState::Present;
+            }
+            detail.assign("no queue observation with a known capacity");
+            return EvidenceState::Unknown;
+        case EvidenceClass::AggregateRate:
+        case EvidenceClass::Service:
+        case EvidenceClass::Provenance:
+            return EvidenceState::Present;
+    }
+    return EvidenceState::Present;
+}
+
 }  // namespace
+
+const QueueObservation* most_pressurized_queue(const EvidenceBundle& bundle) noexcept {
+    const QueueObservation* worst = nullptr;
+    std::uint32_t worst_pressure = 0;
+    const std::size_t count = std::min(bundle.queues.size(), kMaxQueueObservations);
+    for (std::size_t index = 0; index < count; ++index) {
+        const QueueObservation& queue = bundle.queues[index];
+        const std::uint32_t pressure =
+            ratio_bp(queue.occupancy.count(), effective_capacity(queue, bundle).count()).value();
+        if (worst != nullptr && pressure < worst_pressure) continue;
+        if (worst != nullptr && pressure == worst_pressure && !(queue.queue < worst->queue)) continue;
+        worst = &queue;
+        worst_pressure = pressure;
+    }
+    return worst;
+}
 
 bool is_protected_sender(const SenderObservation& sender, const GovernorPolicy& policy) {
     if (policy.protection.never_penalize_explicitly_protected && sender.protected_obligation) return true;
@@ -63,8 +207,7 @@ bool is_synchronized_sender(const SenderObservation& sender,
                             const SynchronizationEvidence& synchronization) {
     if (!sender.first_arrival.valid() || !earliest.valid()) return false;
     if (sender.first_arrival < earliest) return false;
-    const std::int64_t offset = sender.first_arrival.nanos() - earliest.nanos();
-    return offset <= synchronization.sync_window_bound.nanos();
+    return elapsed_nanos(earliest, sender.first_arrival) <= synchronization.sync_window_bound.nanos();
 }
 
 std::string SynchronizationEvidence::summary() const {
@@ -98,9 +241,12 @@ std::vector<SenderCollision> detect_collisions(const EvidenceBundle& bundle) {
         std::uint8_t strongest_service = 0;
         bool protected_seen = false;
         bool unprotected_seen = false;
+        bool contradictory_rows = false;
     };
 
     std::unordered_map<std::uint64_t, Aggregate> by_sender;
+    const bool ordered = strictly_ordered(bundle);
+    std::unordered_map<SenderIdentity, const SenderObservation*, SenderIdentityHash> first_rows;
     const std::size_t count = std::min(bundle.senders.size(), kMaxSendersPerWindow);
     for (std::size_t index = 0; index < count; ++index) {
         const auto& sender = bundle.senders[index];
@@ -117,6 +263,9 @@ std::vector<SenderCollision> detect_collisions(const EvidenceBundle& bundle) {
         } else {
             aggregate.unprotected_seen = true;
         }
+        if (ordered) continue;
+        const auto [first, inserted] = first_rows.emplace(sender.identity, &sender);
+        if (!inserted && !same_attributes(*first->second, sender)) aggregate.contradictory_rows = true;
     }
 
     std::vector<SenderCollision> collisions;
@@ -125,7 +274,7 @@ std::vector<SenderCollision> detect_collisions(const EvidenceBundle& bundle) {
         if (aggregate.incarnations.size() > 1) {
             kind = CollisionKind::DuplicateSenderDifferentIncarnation;
         } else if (aggregate.weakest_service != aggregate.strongest_service ||
-                   (aggregate.protected_seen && aggregate.unprotected_seen)) {
+                   (aggregate.protected_seen && aggregate.unprotected_seen) || aggregate.contradictory_rows) {
             kind = CollisionKind::ContradictoryAttributes;
         }
         if (kind == CollisionKind::None) continue;
@@ -147,26 +296,40 @@ FanInMetrics compute_metrics(const EvidenceBundle& bundle, const GovernorPolicy&
     FanInMetrics metrics{};
     metrics.population_saturated = bundle.fan_in_stamp.truncated || bundle.senders.size() > kMaxSendersPerWindow;
 
-    const std::size_t count = std::min(bundle.senders.size(), kMaxSendersPerWindow);
+    metrics.collisions = detect_collisions(bundle);
+    metrics.collided_senders = static_cast<std::uint32_t>(metrics.collisions.size());
+    std::unordered_set<std::uint64_t> collided;
+    for (const auto& collision : metrics.collisions) collided.insert(collision.sender.value());
+
+    const std::vector<const SenderObservation*> rows = distinct_rows(bundle, policy);
     bool have_arrival = false;
     std::uint64_t aggregate_offered = 0;
     std::uint64_t protected_offered = 0;
+    std::uint64_t penalizable_offered = 0;
     std::uint64_t outstanding_total = 0;
 
     std::vector<FlowId> flows;
-    flows.reserve(count);
+    flows.reserve(rows.size());
+    // Senders are counted, not rows: several flows or incarnations of one
+    // sender are not many senders.
+    std::unordered_set<std::uint64_t> active;
+    active.reserve(rows.size());
+    std::unordered_set<std::uint64_t> protected_senders;
 
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto& sender = bundle.senders[index];
-        if (sender.identity.sender.absent() || !sender.identity.incarnation.valid()) continue;
-
-        aggregate_offered = saturating_add(aggregate_offered, sender.offered_rate.bytes_per_second());
+    for (const SenderObservation* row : rows) {
+        const auto& sender = *row;
+        const std::uint64_t offered = sender.offered_rate.bytes_per_second();
+        aggregate_offered = saturating_add(aggregate_offered, offered);
         outstanding_total = saturating_add(outstanding_total, sender.outstanding.count());
         if (is_protected_sender(sender, policy)) {
-            protected_offered = saturating_add(protected_offered, sender.offered_rate.bytes_per_second());
-            metrics.protected_senders += 1;
+            protected_offered = saturating_add(protected_offered, offered);
+            protected_senders.insert(sender.identity.sender.value());
+        } else if (collided.count(sender.identity.sender.value()) == 0) {
+            // Demand of a collided identity is never reduced: it cannot be told
+            // whose demand it is.
+            penalizable_offered = saturating_add(penalizable_offered, offered);
         }
-        if (sender.first_arrival.valid()) {
+        if (arrived_in_window(sender, bundle)) {
             if (!have_arrival) {
                 metrics.earliest_arrival = sender.first_arrival;
                 metrics.latest_arrival = sender.first_arrival;
@@ -177,22 +340,24 @@ FanInMetrics compute_metrics(const EvidenceBundle& bundle, const GovernorPolicy&
             }
         }
         if (sender.identity.flow.valid()) flows.push_back(sender.identity.flow);
-        metrics.active_senders += 1;
+        active.insert(sender.identity.sender.value());
     }
+    metrics.active_senders = static_cast<std::uint32_t>(active.size());
+    metrics.protected_senders = static_cast<std::uint32_t>(protected_senders.size());
 
     metrics.aggregate_offered = Rate{aggregate_offered};
     metrics.protected_offered = Rate{protected_offered};
-    metrics.penalizable_offered = Rate{aggregate_offered >= protected_offered ? aggregate_offered - protected_offered : 0};
+    metrics.penalizable_offered = Rate{penalizable_offered};
 
     std::sort(flows.begin(), flows.end());
     flows.erase(std::unique(flows.begin(), flows.end()), flows.end());
     metrics.distinct_flows = static_cast<std::uint32_t>(flows.size());
 
-    if (have_arrival && metrics.latest_arrival >= metrics.earliest_arrival) {
-        metrics.arrival_spread = Duration{metrics.latest_arrival.nanos() - metrics.earliest_arrival.nanos()};
+    if (have_arrival) {
+        metrics.arrival_spread = Duration{elapsed_nanos(metrics.earliest_arrival, metrics.latest_arrival)};
     }
     if (bundle.window_start.valid() && bundle.window_end.valid() && bundle.window_end >= bundle.window_start) {
-        metrics.window_width = Duration{bundle.window_end.nanos() - bundle.window_start.nanos()};
+        metrics.window_width = Duration{elapsed_nanos(bundle.window_start, bundle.window_end)};
     }
 
     metrics.service_rate = bundle.capacity.service_rate;
@@ -201,39 +366,28 @@ FanInMetrics compute_metrics(const EvidenceBundle& bundle, const GovernorPolicy&
                                         ? bundle.capacity.buffer_capacity.count() - outstanding_total
                                         : 0};
 
-    const std::size_t queue_count = std::min(bundle.queues.size(), kMaxQueueObservations);
-    std::uint64_t worst_pressure = 0;
-    bool have_queue = false;
-    QueueId worst_queue{};
-    for (std::size_t index = 0; index < queue_count; ++index) {
-        const auto& queue = bundle.queues[index];
-        const auto pressure = ratio_bp(queue.occupancy.count(), queue.capacity.count());
-        const bool better = !have_queue || pressure.value() > worst_pressure ||
-                            (pressure.value() == worst_pressure && queue.queue < worst_queue);
-        if (!better) continue;
-        have_queue = true;
-        worst_pressure = pressure.value();
-        worst_queue = queue.queue;
-        metrics.queue_occupancy = queue.occupancy;
-        metrics.queue_capacity = queue.capacity.count() != 0 ? queue.capacity : bundle.capacity.queue_capacity;
-        metrics.high_watermark = queue.high_watermark;
-        metrics.drop_events = queue.drop_events;
-        metrics.ecn_marks = queue.ecn_marks;
+    if (const QueueObservation* worst = most_pressurized_queue(bundle); worst != nullptr) {
+        metrics.queue_occupancy = worst->occupancy;
+        metrics.queue_capacity = effective_capacity(*worst, bundle);
+        metrics.high_watermark = worst->high_watermark;
+        metrics.queue_pressure_bp = ratio_bp(metrics.queue_occupancy.count(), metrics.queue_capacity.count());
     }
-    metrics.queue_pressure_bp = have_queue
-                                    ? ratio_bp(metrics.queue_occupancy.count(), metrics.queue_capacity.count())
-                                    : BasisPoints{0};
+    // Drops and marks count wherever they happen: a queue that drops collapses
+    // service even when another one is fuller.
+    const std::size_t queue_count = std::min(bundle.queues.size(), kMaxQueueObservations);
+    for (std::size_t index = 0; index < queue_count; ++index) {
+        metrics.drop_events = saturating_add(metrics.drop_events, bundle.queues[index].drop_events);
+        metrics.ecn_marks = saturating_add(metrics.ecn_marks, bundle.queues[index].ecn_marks);
+    }
     metrics.oversubscription_bp = ratio_bp(metrics.aggregate_offered.bytes_per_second(),
                                            metrics.service_rate.bytes_per_second());
-    metrics.collisions = detect_collisions(bundle);
-    metrics.collided_senders = static_cast<std::uint32_t>(metrics.collisions.size());
     return metrics;
 }
 
 namespace {
 
 SynchronizationEvidence compute_synchronization(const EvidenceBundle& bundle,
-                                                const FanInMetrics& metrics,
+                                                FanInMetrics& metrics,
                                                 const GovernorPolicy& policy) {
     SynchronizationEvidence evidence{};
     evidence.evaluated = true;
@@ -243,41 +397,35 @@ SynchronizationEvidence compute_synchronization(const EvidenceBundle& bundle,
     evidence.sync_window_bound = policy.synchronization.sync_window_bound;
     evidence.saturated = metrics.population_saturated;
 
+    std::uint32_t occupied_bp = 10000;  // fraction of the window the arrivals occupy
     if (metrics.window_width.positive()) {
         const auto consumed = ratio_bp(static_cast<std::uint64_t>(metrics.arrival_spread.nanos()),
                                        static_cast<std::uint64_t>(metrics.window_width.nanos()));
         const std::uint32_t capped = consumed.value() > BasisPoints::kMax ? BasisPoints::kMax : consumed.value();
+        occupied_bp = capped;
         evidence.arrival_compression_bp = BasisPoints{10000u > capped ? 10000u - capped : 0u};
     } else {
         evidence.arrival_compression_bp = BasisPoints{0};
     }
 
-    if (metrics.earliest_arrival.valid()) {
-        const std::int64_t limit =
-            metrics.earliest_arrival.nanos() + policy.synchronization.sync_window_bound.nanos();
-        for (const auto& sender : bundle.senders) {
-            if (!sender.identity.valid() || !sender.first_arrival.valid()) continue;
-            if (sender.first_arrival.nanos() <= limit) evidence.synchronized_senders += 1;
-        }
-    }
-
     std::uint64_t synchronized_offered = 0;
-    if (metrics.earliest_arrival.valid()) {
-        const std::int64_t limit =
-            metrics.earliest_arrival.nanos() + policy.synchronization.sync_window_bound.nanos();
-        for (const auto& sender : bundle.senders) {
-            if (!sender.identity.valid() || !sender.first_arrival.valid()) continue;
-            if (sender.first_arrival.nanos() <= limit) {
-                synchronized_offered = saturating_add(synchronized_offered,
-                                                      sender.offered_rate.bytes_per_second());
-            }
-        }
+    std::unordered_set<std::uint64_t> synchronized_senders;
+    for (const SenderObservation* row : distinct_rows(bundle, policy)) {
+        if (!arrived_in_window(*row, bundle)) continue;
+        if (!is_synchronized_sender(*row, metrics.earliest_arrival, evidence)) continue;
+        synchronized_senders.insert(row->identity.sender.value());
+        synchronized_offered = saturating_add(synchronized_offered, row->offered_rate.bytes_per_second());
     }
+    evidence.synchronized_senders = static_cast<std::uint32_t>(synchronized_senders.size());
+    metrics.synchronized_offered = Rate{synchronized_offered};
+    metrics.synchronization_bp = evidence.arrival_compression_bp.value();
     evidence.synchronized_share_bp =
         ratio_bp(synchronized_offered, metrics.aggregate_offered.bytes_per_second());
 
+    // The floor counts senders that are shown to be synchronized. Senders whose
+    // arrival is not known, or lies elsewhere, do not make a synchronized crowd.
     evidence.population_floor_met =
-        evidence.population >= policy.synchronization.min_synchronized_senders;
+        evidence.synchronized_senders >= policy.synchronization.min_synchronized_senders;
 
     // The window being narrower than the synchronization bound makes the
     // relative-compression test trivially satisfied; otherwise the arrivals
@@ -285,8 +433,7 @@ SynchronizationEvidence compute_synchronization(const EvidenceBundle& bundle,
     const bool window_inside_bound = metrics.window_width.positive() &&
                                      metrics.window_width <= policy.synchronization.sync_window_bound;
     const bool relative_ok = window_inside_bound ||
-                             evidence.arrival_compression_bp.value() >=
-                                 policy.synchronization.sync_index_threshold_bp;
+                             occupied_bp <= policy.synchronization.sync_index_threshold_bp;
     const bool absolute_ok = metrics.arrival_spread <= policy.synchronization.sync_window_bound &&
                              metrics.active_senders > 0 && metrics.window_width.positive();
     evidence.window_compressed = absolute_ok && relative_ok;
@@ -333,24 +480,32 @@ AuthorityCheck check_authority(const EvidenceBundle& bundle,
                 state = EvidenceState::Stale;
                 detail.assign("evidence passed its declared validity horizon");
             } else if (policy.authority.max_freshness_horizon_nanos > 0 && bundle.now.valid() &&
-                       bundle.now.nanos() - stamp->observed_at.nanos() >
-                           static_cast<std::int64_t>(policy.authority.max_freshness_horizon_nanos)) {
+                       static_cast<std::uint64_t>(elapsed_nanos(stamp->observed_at, bundle.now)) >
+                           static_cast<std::uint64_t>(policy.authority.max_freshness_horizon_nanos)) {
                 state = EvidenceState::Stale;
                 detail.assign("evidence is older than the configured freshness horizon");
-            } else if (stamp->window.valid() && bundle.window.valid() && stamp->window != bundle.window) {
+            } else if (stamp->window != bundle.window) {
                 state = EvidenceState::OutOfWindow;
                 detail.assign("evidence belongs to a different window");
-            } else if (stamp->sequence != 0 && last_sequence[index] != 0 &&
-                       stamp->sequence <= last_sequence[index]) {
+            } else if (stamp->window_generation.valid() && bundle.window_generation.valid() &&
+                       stamp->window_generation != bundle.window_generation) {
+                const bool older = bundle.window_generation.newer_than(stamp->window_generation);
+                state = older ? EvidenceState::Superseded : EvidenceState::OutOfWindow;
+                detail.assign(older ? "evidence belongs to a superseded generation of the window"
+                                    : "evidence belongs to a different generation of the window");
+            } else if (last_sequence[index] != 0 && stamp->sequence <= last_sequence[index]) {
                 state = EvidenceState::Reordered;
                 detail.assign("evidence sequence is not newer than the last accepted sequence");
-            } else if (klass == EvidenceClass::Capacity && !bundle.capacity.service_rate.positive()) {
-                state = EvidenceState::Contradictory;
-                detail.assign("destination capacity reports no positive service rate");
-            } else if (klass == EvidenceClass::Provenance &&
+            } else if (stamp->sequence == 0) {
+                // Without a sequence a replay could not be told from new evidence.
+                state = EvidenceState::Unknown;
+                detail.assign("evidence carries no sequence");
+            } else if ((klass == EvidenceClass::Provenance || policy.authority.require_provenance) &&
                        (!stamp->provenance.valid() || !stamp->provenance_generation.valid())) {
                 state = EvidenceState::Unknown;
                 detail.assign("provenance identity or generation is absent");
+            } else {
+                state = content_state(bundle, klass, detail);
             }
         } else if (detail.empty()) {
             detail.assign("evidence is not present");
@@ -359,8 +514,11 @@ AuthorityCheck check_authority(const EvidenceBundle& bundle,
         check.classes[index] = state;
         if (klass == EvidenceClass::Provenance && state == EvidenceState::Present) saw_provenance = true;
 
+        // A class that is not required may be absent. When it is supplied it is
+        // validated like the others, and what fails validation denies authority.
         const bool required = policy.authority.required_classes[index];
-        if (required && state != EvidenceState::Present && check.reason == RefusalReason::None) {
+        const bool denies = state != EvidenceState::Present && (required || state != EvidenceState::Unknown);
+        if (denies && check.reason == RefusalReason::None) {
             check.reason = refusal_for_state(state);
             std::string composed(to_string(klass));
             composed.append(": ");
@@ -419,6 +577,24 @@ IncidentKind classify_instantaneous(const FanInMetrics& metrics,
     return IncidentKind::OrdinaryManyToOne;
 }
 
+namespace {
+
+// The policy with its pressure thresholds lowered by the exit margin. An
+// incident that was entered at a threshold is left only below this band.
+[[nodiscard]] GovernorPolicy exit_band(const GovernorPolicy& policy) {
+    const auto lowered = [&policy](std::uint32_t threshold) {
+        const std::uint32_t margin = policy.hysteresis.exit_margin_bp;
+        return threshold > margin ? threshold - margin : 1u;
+    };
+    GovernorPolicy band = policy;
+    band.pressure.risk_oversubscription_bp = lowered(policy.pressure.risk_oversubscription_bp);
+    band.pressure.collapse_oversubscription_bp = lowered(policy.pressure.collapse_oversubscription_bp);
+    band.pressure.active_queue_pressure_bp = lowered(policy.pressure.active_queue_pressure_bp);
+    return band;
+}
+
+}  // namespace
+
 Severity derive_severity(IncidentKind kind, const FanInMetrics& metrics, const GovernorPolicy& policy) {
     const auto& pressure = policy.pressure;
     switch (kind) {
@@ -452,28 +628,12 @@ std::vector<SenderContribution> rank_contributions(const EvidenceBundle& bundle,
     collided.reserve(collisions.size() * 2 + 1);
     for (const auto& collision : collisions) collided.insert(collision.sender.value());
 
+    const std::vector<const SenderObservation*> rows = distinct_rows(bundle, policy);
     std::vector<SenderContribution> contributions;
-    const std::size_t count = std::min(bundle.senders.size(), kMaxSendersPerWindow);
-    contributions.reserve(count);
+    contributions.reserve(rows.size());
 
-    const std::int64_t limit =
-        metrics.earliest_arrival.valid()
-            ? metrics.earliest_arrival.nanos() + synchronization.sync_window_bound.nanos()
-            : 0;
-
-    std::unordered_set<std::uint64_t> seen_identity;
-    seen_identity.reserve(count * 2 + 1);
-
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto& sender = bundle.senders[index];
-        if (!sender.identity.valid()) continue;
-        // Duplicate (sender, incarnation, flow) rows are collapsed to the first
-        // occurrence so one identity cannot be counted twice.
-        const std::uint64_t key = sender.identity.sender.value() ^
-                                  (sender.identity.incarnation.value() * 0x9E3779B97F4A7C15ULL) ^
-                                  (sender.identity.flow.value() * 0xC2B2AE3D27D4EB4FULL);
-        if (!seen_identity.insert(key).second) continue;
-
+    for (const SenderObservation* row : rows) {
+        const auto& sender = *row;
         SenderContribution contribution{};
         contribution.identity = sender.identity;
         contribution.service = sender.service;
@@ -484,14 +644,12 @@ std::vector<SenderContribution> rank_contributions(const EvidenceBundle& bundle,
             ratio_bp(sender.offered_rate.bytes_per_second(), metrics.aggregate_offered.bytes_per_second());
         contribution.aggregate_share_bp =
             ratio_bp(sender.offered_rate.bytes_per_second(), metrics.service_rate.bytes_per_second());
-        if (sender.first_arrival.valid() && metrics.earliest_arrival.valid() &&
-            sender.first_arrival >= metrics.earliest_arrival) {
-            contribution.arrival_offset =
-                Duration{sender.first_arrival.nanos() - metrics.earliest_arrival.nanos()};
+        if (sender.first_arrival.valid() && metrics.earliest_arrival.valid()) {
+            contribution.arrival_offset = Duration{elapsed_nanos(metrics.earliest_arrival, sender.first_arrival)};
         }
         contribution.synchronized =
-            synchronization.synchronized && limit != 0 && sender.first_arrival.valid() &&
-            sender.first_arrival.nanos() <= limit && sender.first_arrival.nanos() >= metrics.earliest_arrival.nanos();
+            synchronization.synchronized && arrived_in_window(sender, bundle) &&
+            is_synchronized_sender(sender, metrics.earliest_arrival, synchronization);
         contribution.mitigable = contribution.synchronized && !contribution.protected_obligation &&
                                  !contribution.collided;
 
@@ -564,9 +722,26 @@ Classification classify(const EvidenceBundle& bundle,
     // clean streak and steps down through Recovery instead of dropping straight
     // back to an ordinary classification.
     const int prior_rank = kind_rank(context.prior_kind);
-    const int current_rank = kind_rank(instantaneous);
+    int current_rank = kind_rank(instantaneous);
+    if (prior_rank > current_rank && prior_rank >= kind_rank(IncidentKind::SynchronizedIncastRisk)) {
+        const IncidentKind banded = classify_instantaneous(metrics, synchronization, exit_band(policy));
+        if (kind_rank(banded) > current_rank) {
+            effective = kind_rank(banded) < prior_rank ? banded : context.prior_kind;
+            current_rank = kind_rank(effective);
+            classification.hysteresis_held = true;
+            classification.notes.emplace_back("de-escalation held: still inside the exit margin");
+        }
+    }
     if (prior_rank > current_rank && prior_rank > 0) {
-        const bool dwell_met = (context.clean_streak + 1) >= policy.hysteresis.min_dwell_windows;
+        classification.lower_streak = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(std::uint64_t{context.lower_streak} + 1,
+                                    std::numeric_limits<std::uint32_t>::max()));
+        // A lower class that is itself an incident has no clean windows. Its
+        // dwell counts the windows spent below the prior classification.
+        const bool still_incident = current_rank >= kind_rank(IncidentKind::SynchronizedIncastRisk);
+        const std::uint64_t dwelt = still_incident ? std::uint64_t{classification.lower_streak}
+                                                   : std::uint64_t{context.clean_streak} + 1;
+        const bool dwell_met = dwelt >= policy.hysteresis.min_dwell_windows;
         if (!dwell_met) {
             effective = context.prior_kind;
             classification.hysteresis_held = true;
@@ -576,8 +751,6 @@ Classification classify(const EvidenceBundle& bundle,
             effective = IncidentKind::Recovery;
             classification.hysteresis_held = true;
             classification.notes.emplace_back("de-escalation stepped down to Recovery");
-        } else if (current_rank > 0) {
-            effective = instantaneous;
         }
     }
 

@@ -69,6 +69,8 @@ std::optional<std::int64_t> parse_i64(std::string_view text) noexcept {
 
 std::optional<double> parse_double(std::string_view text) noexcept {
     if (text.empty() || text.size() > 64) return std::nullopt;
+    // strtod also takes leading spaces and hexadecimal numbers.
+    if (text.find_first_not_of("0123456789+-.eE") != std::string_view::npos) return std::nullopt;
     const std::string buffer(text);
     char* end = nullptr;
     const double value = std::strtod(buffer.c_str(), &end);

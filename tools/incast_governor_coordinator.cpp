@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "command_line.hpp"
 #include "incast/coordinator.hpp"
@@ -15,9 +16,24 @@
 int main(int argc, char** argv) {
     using namespace incast;
     const tools::Arguments arguments = tools::parse_arguments(argc, argv);
+    // Port 0 lets the system choose; more sessions than there are ports cannot exist.
+    const std::vector<tools::Option> options{
+        tools::number("--port", 0, 65'535),
+        tools::text("--token"),
+        tools::text("--state-dir"),
+        tools::number("--lease-ms", 1, tools::kMaxMilliseconds),
+        tools::number("--max-connections", 1, 65'535),
+        tools::flag("--help")};
+    std::vector<std::string> words;
+    const std::string problem = tools::check_arguments(arguments, options, 0, words);
+    if (!problem.empty()) {
+        std::fprintf(stderr, "incast-governor-coordinator: %s\n", problem.c_str());
+        return 1;
+    }
     if (arguments.has("--help")) {
         std::puts("incast-governor-coordinator --port N --token T [--state-dir DIR] [--lease-ms N]");
-        return 0;
+        std::puts("                            [--max-connections N]");
+        return tools::output_written() ? 0 : 1;
     }
 
     CoordinatorConfig config{};
@@ -39,7 +55,11 @@ int main(int argc, char** argv) {
     std::printf("ready port=%u boot=%llu epoch=%llu\n", static_cast<unsigned>(coordinator.port()),
                 static_cast<unsigned long long>(coordinator.boot().value()),
                 static_cast<unsigned long long>(coordinator.epoch().value()));
-    std::fflush(stdout);
+    if (!tools::output_written()) {
+        // Whoever started the coordinator waits for this line and learns the port from it.
+        std::fprintf(stderr, "coordinator readiness could not be reported\n");
+        return 1;
+    }
 
     const Status ran = coordinator.run();
     const auto statistics = coordinator.statistics();
@@ -53,9 +73,13 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(statistics.epoch_advances),
                 static_cast<unsigned long long>(statistics.frames_in),
                 static_cast<unsigned long long>(statistics.frames_out));
-    std::fflush(stdout);
+    const bool reported = tools::output_written();
     if (!ran) {
         std::fprintf(stderr, "coordinator stopped with error: %s\n", ran.error().detail.c_str());
+        return 1;
+    }
+    if (!reported) {
+        std::fprintf(stderr, "coordinator statistics could not be written\n");
         return 1;
     }
     return 0;

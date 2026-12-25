@@ -6,6 +6,7 @@
 #define INCAST_MODEL_HPP
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,12 +113,59 @@ private:
     return current >= start ? Duration{current.nanos() - start.nanos()} : Duration{0};
 }
 
+// Nanoseconds from one instant to a later one. Saturates instead of wrapping,
+// and is zero when the second instant is not later.
+[[nodiscard]] constexpr std::int64_t elapsed_nanos(Timestamp from, Timestamp to) noexcept {
+    if (to <= from) return 0;
+    const std::uint64_t distance =
+        static_cast<std::uint64_t>(to.nanos()) - static_cast<std::uint64_t>(from.nanos());
+    constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max();
+    return distance > static_cast<std::uint64_t>(limit) ? limit : static_cast<std::int64_t>(distance);
+}
+
+// The instant a non-negative duration after another one, saturating at the end
+// of the time range.
+[[nodiscard]] constexpr Timestamp saturating_after(Timestamp start, Duration duration) noexcept {
+    constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max();
+    if (duration.nanos() > 0 && start.nanos() > limit - duration.nanos()) return Timestamp{limit};
+    return Timestamp{start.nanos() + duration.nanos()};
+}
+
+// value * factor / divisor, rounded down. The product may exceed 64 bits; only
+// a quotient that does not fit saturates. Zero when the divisor is zero.
+[[nodiscard]] constexpr std::uint64_t scaled_quotient(std::uint64_t value,
+                                                      std::uint64_t factor,
+                                                      std::uint64_t divisor) noexcept {
+    if (divisor == 0 || value == 0 || factor == 0) return 0;
+    if (factor <= std::numeric_limits<std::uint64_t>::max() / value) return value * factor / divisor;
+    const std::uint64_t whole = value / divisor;
+    const std::uint64_t part = value % divisor;
+    std::uint64_t quotient = 0;
+    std::uint64_t rest = 0;  // always below the divisor
+    for (int bit = 63; bit >= 0; --bit) {
+        quotient = saturating_add(quotient, quotient);
+        if (rest >= divisor - rest) {
+            rest -= divisor - rest;
+            quotient = saturating_add(quotient, 1);
+        } else {
+            rest += rest;
+        }
+        if (((factor >> bit) & 1ULL) == 0) continue;
+        quotient = saturating_add(quotient, whole);
+        if (rest >= divisor - part) {
+            rest -= divisor - part;
+            quotient = saturating_add(quotient, 1);
+        } else {
+            rest += part;
+        }
+    }
+    return quotient;
+}
+
 // Ratio helper in basis points with saturation; never divides by zero.
 [[nodiscard]] inline BasisPoints ratio_bp(std::uint64_t numerator, std::uint64_t denominator) noexcept {
     if (denominator == 0) return BasisPoints{0};
-    const std::uint64_t scaled = saturating_mul(numerator, 10000ULL);
-    if (scaled == std::numeric_limits<std::uint64_t>::max()) return BasisPoints{BasisPoints::kMax};
-    const std::uint64_t result = scaled / denominator;
+    const std::uint64_t result = scaled_quotient(numerator, 10000ULL, denominator);
     const std::uint64_t capped = result > BasisPoints::kMax ? BasisPoints::kMax : result;
     return BasisPoints{static_cast<std::uint32_t>(capped)};
 }
